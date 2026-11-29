@@ -784,7 +784,8 @@ class TestImageApiSurface:
         assert result["error_type"] == "auth_error"
         assert "_retryable" not in result
 
-    def test_catalog_models_are_offered_only_by_openrouter(self):
+    @patch("requests.get", side_effect=ConnectionError("offline catalog"))
+    def test_catalog_models_are_offered_only_by_openrouter(self, _get):
         from plugins.image_gen.openrouter import _IMAGE_API_MODELS, _build_providers
 
         by_name = {p.name: p for p in _build_providers()}
@@ -793,6 +794,29 @@ class TestImageApiSurface:
         assert set(_IMAGE_API_MODELS) <= openrouter_ids
         assert not (set(_IMAGE_API_MODELS) & nous_ids)
 
+    def test_live_catalog_replaces_snapshot_and_nous_never_queries_image_api(self):
+        from plugins.image_gen.openrouter import _IMAGE_API_MODELS, _build_providers
+
+        image_id = next(iter(_IMAGE_API_MODELS))
+        chat_id = "fixture/chat-image"
+        calls = []
+
+        def catalog(url, **_kwargs):
+            calls.append(url)
+            response = MagicMock()
+            data = ([{"id": image_id}] if url.endswith("/images/models") else [
+                {"id": chat_id, "architecture": {"output_modalities": ["image"]}},
+                {"id": "fixture/text-only", "architecture": {"output_modalities": ["text"]}},
+            ])
+            response.json.return_value = {"data": data}
+            return response
+
+        by_name = {p.name: p for p in _build_providers()}
+        with patch(_RUNTIME, return_value=_runtime_ok()), patch("requests.get", side_effect=catalog):
+            assert {m["id"] for m in by_name["openrouter"].list_models()} == {image_id, chat_id}
+            calls.clear()
+            assert {m["id"] for m in by_name["nous"].list_models()} == {chat_id}
+        assert calls and all(url.endswith("/models") and not url.endswith("/images/models") for url in calls)
 
 
 class TestRegistration:
