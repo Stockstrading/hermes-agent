@@ -557,8 +557,6 @@ try:
     _open_session_db_at_path(Path(sys.argv[1]), read_only=True).close()
     print("RESULT 200", time.monotonic() - started, flush=True)
 except HTTPException as exc:
-    import traceback
-    traceback.print_exception(exc, file=sys.stdout)
     print("RESULT", exc.status_code, time.monotonic() - started, exc.detail, flush=True)
 '''
 

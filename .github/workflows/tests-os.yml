@@ -77,8 +77,8 @@ jobs:
   os-tests:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    # Serial files trade throughput for process-startup headroom; per-file
-    # timeouts and all assertions remain unchanged.
+    # Serial files trade throughput for process-startup headroom; runtime
+    # and per-test timeouts remain unchanged. ARM's file cap is measured below.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -126,14 +126,6 @@ jobs:
           extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web"]'
           test-environment: 'true'
           prune-python-cache: true
-
-      - name: Diagnose hosted Windows Git layout
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          git --version
-          Get-ChildItem 'C:\Program Files\Git' -Directory | Select-Object Name
-          Test-Path 'C:\Program Files\Git\ucrt64\libexec\git-core\git.exe'
 
       - name: Run ${{ matrix.marker }} tests
         # scripts/run_tests.sh — the canonical runner, same as every other
@@ -203,13 +195,15 @@ jobs:
           scripts/run_tests.sh --files "$FILES" -- \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             -m "platforms and not integration" \
-            -v --tb=long --durations=0
+            -v --tb=short
         env:
           # Each file can spawn several processes. Avoid cross-file contention
           # on standard hosted runners; preserve test deadlines and assertions.
           HERMES_TEST_WORKERS: 1
-          # Diagnostic only: collect ARM per-test durations before sizing its file cap.
-          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.runner == 'windows-11-arm' && '900' || '300' }}
+          # CI 46270573004: ARM marker file passed 19 tests in 834.52s;
+          # ceil(3x measured), matching the runner's cached-duration headroom.
+          # Only ARM rows differ; per-test and runtime deadlines stay unchanged.
+          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.runner == 'windows-11-arm' && '2504' || '300' }}
           HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
