@@ -557,6 +557,8 @@ try:
     _open_session_db_at_path(Path(sys.argv[1]), read_only=True).close()
     print("RESULT 200", time.monotonic() - started, flush=True)
 except HTTPException as exc:
+    import traceback
+    traceback.print_exception(exc, file=sys.stdout)
     print("RESULT", exc.status_code, time.monotonic() - started, exc.detail, flush=True)
 '''
 
@@ -599,8 +601,8 @@ def test_slow_browse_reconcile_gives_up_inside_its_budget_and_boot_waits_it_out(
     assert status == "503", out
     assert float(elapsed) < budget_s + 2, out
     detail = " ".join(detail)
-    assert "nothing was changed" in detail
-    assert "`hermes -p scribe sessions repair`" in detail and "gateway" not in detail.lower()
+    assert "nothing was changed" in detail, out
+    assert "`hermes -p scribe sessions repair`" in detail and "gateway" not in detail.lower(), out
     assert _file_state(path) == before
     assert "last_read_at" not in _session_columns(path)
 

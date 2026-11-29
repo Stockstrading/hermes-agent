@@ -127,6 +127,14 @@ jobs:
           test-environment: 'true'
           prune-python-cache: true
 
+      - name: Diagnose hosted Windows Git layout
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git --version
+          Get-ChildItem 'C:\Program Files\Git' -Directory | Select-Object Name
+          Test-Path 'C:\Program Files\Git\ucrt64\libexec\git-core\git.exe'
+
       - name: Run ${{ matrix.marker }} tests
         # scripts/run_tests.sh — the canonical runner, same as every other
         # lane: per-file subprocess isolation (run_tests_parallel.py). It
@@ -195,11 +203,13 @@ jobs:
           scripts/run_tests.sh --files "$FILES" -- \
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             -m "platforms and not integration" \
-            -v --tb=short
+            -v --tb=long --durations=0
         env:
           # Each file can spawn several processes. Avoid cross-file contention
           # on standard hosted runners; preserve test deadlines and assertions.
           HERMES_TEST_WORKERS: 1
+          # Diagnostic only: collect ARM per-test durations before sizing its file cap.
+          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.runner == 'windows-11-arm' && '900' || '300' }}
           HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
