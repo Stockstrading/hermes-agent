@@ -12,7 +12,7 @@ def test_ucrt_candidate_is_used_only_after_a_successful_probe(tmp_path, monkeypa
     real.parent.mkdir(parents=True)
     real.touch()
     monkeypatch.setattr(git, 'Path', lambda base: tmp_path / ('x86' if '(x86)' in base else '.'))
-    monkeypatch.setattr(git, '_portable_git_candidates', lambda: [])
+    monkeypatch.setattr(git, '_portable_git_candidates', list)
     calls = []
 
     def check(argv):
