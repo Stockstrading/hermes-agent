@@ -3961,8 +3961,11 @@ def guard_event_counts(conn: sqlite3.Connection, *, window_seconds: int = 86400)
     """
     cutoff = int(time.time()) - int(window_seconds)
     counts: dict[str, int] = {}
+    distinct_guarded = 0
+    # One statement = one snapshot, so the raw and distinct counts agree.
     for row in conn.execute(
-        "SELECT kind, COUNT(*) AS n FROM task_events "
+        "SELECT kind, COUNT(*) AS n, COUNT(DISTINCT task_id) AS tasks "
+        "FROM task_events "
         "WHERE created_at >= ? AND kind IN "
         "('respawn_guarded', 'block_loop_detected', 'unblocked', "
         "'auto_blocked', 'rate_limited') "
@@ -3970,15 +3973,12 @@ def guard_event_counts(conn: sqlite3.Connection, *, window_seconds: int = 86400)
         (cutoff,),
     ):
         counts[row["kind"]] = int(row["n"])
-    distinct_guarded = conn.execute(
-        "SELECT COUNT(DISTINCT task_id) AS n FROM task_events "
-        "WHERE created_at >= ? AND kind = 'respawn_guarded'",
-        (cutoff,),
-    ).fetchone()
+        if row["kind"] == "respawn_guarded":
+            distinct_guarded = int(row["tasks"])
     return {
         "window_seconds": int(window_seconds),
         "respawn_guarded": counts.get("respawn_guarded", 0),
-        "respawn_guarded_distinct_tasks": int(distinct_guarded["n"]) if distinct_guarded else 0,
+        "respawn_guarded_distinct_tasks": distinct_guarded,
         "block_loop_detected": counts.get("block_loop_detected", 0),
         "unblocked": counts.get("unblocked", 0),
         "auto_blocked": counts.get("auto_blocked", 0),

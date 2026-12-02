@@ -817,6 +817,51 @@ def test_respawn_guard_event_logs_immediately_on_reason_change(
         assert kbd._respawn_guard_event_due(conn, tid, "rate_limit_cooldown", now=now) is False
 
 
+def test_respawn_guard_event_reannounces_exactly_at_window_boundary(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
+    """``>=`` boundary: one second before the window stays suppressed, exactly
+    at the window logs again."""
+    now = 10_000_000
+    window = kbd._RESPAWN_GUARD_EVENT_REANNOUNCE_SECONDS
+    monkeypatch.setattr(kbd.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="has-open-pr", assignee="alice")
+        kb.add_comment(conn, tid, author="worker", body="Opened https://github.com/org/repo/pull/7")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
+
+        monkeypatch.setattr(kbd.time, "time", lambda: now + window - 1)
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
+        n = lambda: len([e for e in kb.list_events(conn, tid) if e.kind == "respawn_guarded"])
+        assert n() == 1
+
+        monkeypatch.setattr(kbd.time, "time", lambda: now + window)
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
+        assert n() == 2
+
+
+def test_dispatch_logs_immediately_when_guard_reason_changes(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
+    """Through ``dispatch_once`` (call-site wiring): a reason change inside the
+    window logs at once; the same reason does not."""
+    now = 10_000_000
+    monkeypatch.setattr(kbd.time, "time", lambda: now)
+    reasons = iter(["active_pr", "active_pr", "recent_success"])
+    monkeypatch.setattr(kbd, "check_respawn_guard", lambda *a, **k: next(reasons))
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="alice")
+        for _ in range(3):
+            kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
+        reasons_logged = [
+            e.payload["reason"] for e in kb.list_events(conn, tid) if e.kind == "respawn_guarded"
+        ]
+
+    assert reasons_logged == ["active_pr", "recent_success"]
+
+
 def test_guard_event_counts_window(kanban_home):
     """``guard_event_counts`` only counts events inside the requested window,
     and distinguishes raw event volume from distinct affected tasks."""

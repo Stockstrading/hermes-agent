@@ -2153,9 +2153,13 @@ def _dispatch_lane_task(
         # ``_respawn_guard_event_due``) — the dispatch tick still skips the spawn
         # every time (correctness is unaffected), but a card parked on the same
         # reason for hours/days no longer writes one row per tick.
-        if not dry_run and _respawn_guard_event_due(conn, task_id, guard_reason, now=int(time.time())):
+        # The due-check runs INSIDE the write txn so two dispatchers (the tick
+        # lock degrades to a no-op when it cannot be taken) cannot both read
+        # "due" and both insert.
+        if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                if _respawn_guard_event_due(conn, task_id, guard_reason, now=int(time.time())):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     def _count_spawn(name: str) -> None:
