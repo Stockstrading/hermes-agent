@@ -50,6 +50,20 @@ TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "st
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
 
 
+# WhatsApp is the owner's phone: only send outcomes and owner decisions there.
+# Review steps, retries and infrastructure noise still go to every other platform.
+_QUIET_PLATFORMS = frozenset({"whatsapp"})
+
+
+def owner_relevant_event(ev) -> bool:
+    """True for events the owner must see on a quiet platform: done, or waiting on the owner."""
+    if ev.kind == "completed":
+        return True
+    if ev.kind in {"blocked", "block_loop_detected"}:
+        return (ev.payload or {}).get("kind") == "needs_input"
+    return False
+
+
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
     if ev.kind in {"crashed", "timed_out", "gave_up"}:
@@ -315,6 +329,9 @@ class _Collector:
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
             thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
+        if events and platform in _QUIET_PLATFORMS:
+            # The claim already advanced the cursor, so dropped events are not re-sent.
+            events = [ev for ev in events if owner_relevant_event(ev)]
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
