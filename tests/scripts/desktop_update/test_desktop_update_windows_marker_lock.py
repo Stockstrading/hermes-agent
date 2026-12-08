@@ -7,6 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -98,7 +99,12 @@ def test_a7_concurrent_claimants_over_a_dead_marker_yield_one_owner(tmp_path: Pa
 # -- the update child is the delegate before it runs anything ------------------
 
 FIND_UPDATE_CHILD = r"""
-param([int]$Parent, [int]$Seconds)
+param([int]$Seconds)
+$ErrorActionPreference = 'Stop'
+# Warm CIM before the script enters its bounded marker-delegate publication window.
+$null = Get-CimInstance Win32_Process -Filter 'ParentProcessId=0'
+[Console]::Out.WriteLine('ready')
+$Parent = [int][Console]::In.ReadLine()
 $deadline = (Get-Date).AddSeconds($Seconds)
 while ((Get-Date) -lt $deadline) {
     $row = Get-CimInstance Win32_Process -Filter "ParentProcessId=$Parent" |
@@ -124,20 +130,33 @@ def test_script_killed_before_publishing_the_delegate_runs_no_update(tmp_path: P
     marker = home / MARKER
     finder = tmp_path / 'find_child.ps1'
     finder.write_text(FIND_UPDATE_CHILD, encoding='utf-8')
-    script = _script(home, install=install, HANDOFF_HOLD=str(hold))
+    child_finder = subprocess.Popen(
+        [POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(finder), '-Seconds', '60'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready = threading.Event()
+    lines = []
+
+    def read_ready():
+        lines.append(child_finder.stdout.readline().strip())
+        ready.set()
+
+    reader = threading.Thread(target=read_ready)
+    reader.start()
+    script = None
     lock = None
     try:
+        assert ready.wait(60) and lines == ['ready'], 'CIM child finder did not become ready'
+        script = _script(home, install=install, HANDOFF_HOLD=str(hold))
         deadline = time.monotonic() + 60
         while not (marker.exists() and _custodian(home, script.pid)
                    and marker.read_bytes().split(b'\n')[0] == _custodian(home, script.pid).encode()):
             assert time.monotonic() < deadline and script.poll() is None, 'script never claimed'
             time.sleep(0.02)
         lock = _HeldLock(home)   # after the claim, before the delegate publication
-        child = subprocess.run([POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(finder),
-                                '-Parent', str(script.pid), '-Seconds', '60'],
-                               capture_output=True, text=True, timeout=90, check=False)
-        assert child.returncode == 0, 'the update child never appeared'
-        watch = _ProcessWatch(int(child.stdout))
+        child_out, child_err = child_finder.communicate(input=f'{script.pid}\n', timeout=90)
+        log = home / 'logs/desktop-update-handoff.log'
+        assert child_finder.returncode == 0, (child_out, child_err, log.read_text(encoding='utf-8-sig'))
+        watch = _ProcessWatch(int(child_out))
         try:
             subprocess.run(['taskkill', '/F', '/PID', str(script.pid)], capture_output=True, check=True)
             script.wait(timeout=30)
@@ -154,9 +173,14 @@ def test_script_killed_before_publishing_the_delegate_runs_no_update(tmp_path: P
         if lock:
             lock.release()
         hold.touch()
-        if script.poll() is None:
+        if script is not None and script.poll() is None:
             subprocess.run(['taskkill', '/T', '/F', '/PID', str(script.pid)], capture_output=True, check=False)
             script.wait()
+        if child_finder.poll() is None:
+            child_finder.kill()
+        child_finder.wait()
+        reader.join(timeout=5)
+        assert not reader.is_alive(), 'child-finder reader did not stop'
     deadline = time.monotonic() + 60   # the custodian releases the marker once the lock is free
     while (verdict := _op(home, '-MarkerOp', 'reclaim')[1]).startswith('live '):
         assert time.monotonic() < deadline
