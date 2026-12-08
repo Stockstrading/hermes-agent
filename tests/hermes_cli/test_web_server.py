@@ -3608,6 +3608,16 @@ class TestDenormalizeProviderSwitch:
     model string changes to one served by a different provider, the saved
     provider must follow it (issue #14058)."""
 
+    @pytest.fixture(autouse=True)
+    def _offline_openrouter_listing(self, monkeypatch):
+        """Pin the OpenRouter /models listing. The provider switch validates the model against
+        it; the live listing drops models over time (``google/gemini-2.5-flash`` is gone), which
+        made these tests depend on the network and on OpenRouter's current catalog."""
+        monkeypatch.setattr(
+            "hermes_cli.models.fetch_api_models",
+            lambda *_a, **_kw: ["google/gemini-2.5-flash", "openai/gpt-5.5-zzz"],
+        )
+
     def test_vendor_slug_switches_off_non_aggregator_provider(self):
         """ollama-local + a vendor/model slug → switch to openrouter and drop
         the stale local base_url (the issue's exact repro)."""
