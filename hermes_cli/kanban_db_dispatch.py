@@ -26,6 +26,11 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_db_respawn_guard import (
+    RESPAWN_GUARD_PR_URL_RE,
+    RESPAWN_GUARD_PR_WINDOW,
+    respawn_guard_event_due,
+)
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 if TYPE_CHECKING:
@@ -75,27 +80,6 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # wall, burning a worker slot every tick for hours. Overridable via
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
-
-# Within this window a GitHub PR URL in a comment blocks re-spawn.
-_RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
-
-# A card parked on "active_pr" (waiting on review/merge) or "recent_success"
-# (waiting on the owner to act on a just-finished run) can sit for the full
-# guard window while the dispatcher re-checks it every tick. Re-checking is
-# cheap; writing a fresh ``respawn_guarded`` event every tick is not — it is
-# the single largest source of task_events churn (finding F10: 32,788
-# respawn_guarded events / 30 days, almost all repeats of the same reason for
-# the same still-parked card). Treat "same reason, same task, within this
-# window" as the equivalent of a dedicated waiting_on_pr/waiting_on_owner
-# state: still skip the spawn every tick, but only log the reason once per
-# window instead of once per tick.
-_RESPAWN_GUARD_EVENT_REANNOUNCE_SECONDS = 3600  # 1 hour
-
-_RESPAWN_GUARD_PR_URL_RE = re.compile(
-    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
-    re.IGNORECASE,
-)
-
 
 @dataclass
 class DispatchResult:
@@ -1566,34 +1550,6 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-def _respawn_guard_event_due(
-    conn: sqlite3.Connection, task_id: str, reason: str, *, now: int,
-) -> bool:
-    """True iff a fresh ``respawn_guarded`` event for ``reason`` is worth logging.
-
-    Equivalent of a waiting_on_pr/waiting_on_owner state (see
-    ``_RESPAWN_GUARD_EVENT_REANNOUNCE_SECONDS``): the dispatcher still skips
-    the spawn every tick, but the SAME reason for the SAME task logs at most
-    once per reannounce window. A reason CHANGE (e.g. ``active_pr`` ->
-    ``recent_success``) always logs immediately — that is new information.
-    """
-    row = conn.execute(
-        "SELECT payload, created_at FROM task_events "
-        "WHERE task_id = ? AND kind = 'respawn_guarded' "
-        "ORDER BY created_at DESC, id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        return True
-    last_payload = _kb._json_or(row["payload"]) or {}
-    if last_payload.get("reason") != reason:
-        return True
-    last_at = row["created_at"]
-    if last_at is None:
-        return True
-    return (now - int(last_at)) >= _RESPAWN_GUARD_EVENT_REANNOUNCE_SECONDS
-
-
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -1684,9 +1640,9 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+                if RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
@@ -2148,17 +2104,10 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
-        #
-        # Only PERSIST the event when it carries new information (see
-        # ``_respawn_guard_event_due``) — the dispatch tick still skips the spawn
-        # every time (correctness is unaffected), but a card parked on the same
-        # reason for hours/days no longer writes one row per tick.
-        # The due-check runs INSIDE the write txn so two dispatchers (the tick
-        # lock degrades to a no-op when it cannot be taken) cannot both read
-        # "due" and both insert.
+        # Persist only when new information (see ``respawn_guard_event_due``); the spawn is still skipped every tick.
         if not dry_run:
             with _kb.write_txn(conn):
-                if _respawn_guard_event_due(conn, task_id, guard_reason, now=int(time.time())):
+                if respawn_guard_event_due(conn, task_id, guard_reason, now=int(time.time())):
                     _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 

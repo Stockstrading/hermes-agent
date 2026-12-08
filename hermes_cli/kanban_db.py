@@ -497,8 +497,6 @@ def board_exists(board: Optional[str] = None) -> bool:
     return _dir_holds_board(board_dir(slug))
 
 
-
-
 def _explicit_board_slug(board: Optional[str]) -> Optional[str]:
     """Explicit caller intent: a direct ``board=`` argument, else the scoped
     ``--board`` context (CLI ``hermes kanban --board``, dashboard plugin_api);
@@ -3951,41 +3949,6 @@ def board_stats(conn: sqlite3.Connection) -> dict:
     }
 
 
-def guard_event_counts(conn: sqlite3.Connection, *, window_seconds: int = 86400) -> dict:
-    """Counts of dispatcher guard/churn event kinds in the trailing window.
-
-    Surfaces the same signals used to diagnose kanban churn (F10: 32,788
-    ``respawn_guarded`` / 280 ``block_loop_detected`` / 835 ``unblocked``
-    events in 30 days) so a daily digest can show the trend instead of
-    requiring an ad-hoc SQL query after the fact.
-    """
-    cutoff = int(time.time()) - int(window_seconds)
-    counts: dict[str, int] = {}
-    distinct_guarded = 0
-    # One statement = one snapshot, so the raw and distinct counts agree.
-    for row in conn.execute(
-        "SELECT kind, COUNT(*) AS n, COUNT(DISTINCT task_id) AS tasks "
-        "FROM task_events "
-        "WHERE created_at >= ? AND kind IN "
-        "('respawn_guarded', 'block_loop_detected', 'unblocked', "
-        "'auto_blocked', 'rate_limited') "
-        "GROUP BY kind",
-        (cutoff,),
-    ):
-        counts[row["kind"]] = int(row["n"])
-        if row["kind"] == "respawn_guarded":
-            distinct_guarded = int(row["tasks"])
-    return {
-        "window_seconds": int(window_seconds),
-        "respawn_guarded": counts.get("respawn_guarded", 0),
-        "respawn_guarded_distinct_tasks": distinct_guarded,
-        "block_loop_detected": counts.get("block_loop_detected", 0),
-        "unblocked": counts.get("unblocked", 0),
-        "auto_blocked": counts.get("auto_blocked", 0),
-        "rate_limited": counts.get("rate_limited", 0),
-    }
-
-
 def _counts_by_assignee(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
     """``{assignee: {status: n}}`` over non-archived tasks."""
     counts: dict[str, dict[str, int]] = {}
@@ -4262,6 +4225,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
+from hermes_cli.kanban_db_respawn_guard import guard_event_counts
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
