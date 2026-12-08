@@ -30,6 +30,14 @@ jobs:
       - name: Check for unmapped contributor emails
         id: check-emails
         run: |
+          # The mapping feeds upstream's release attribution; a fork has no such list.
+          if [ "$GITHUB_REPOSITORY" != "NousResearch/hermes-agent" ]; then
+            echo "Contributor attribution check is upstream-only; skipped in $GITHUB_REPOSITORY."
+            echo "review_status=[]" >> "$GITHUB_OUTPUT"
+            echo "review_status=[]" > review-status.json
+            exit 0
+          fi
+
           # Get the merge base between this PR and main
           MERGE_BASE=$(git merge-base origin/main HEAD)
 
