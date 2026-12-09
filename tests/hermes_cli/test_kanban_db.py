@@ -529,15 +529,44 @@ def test_end_run_clears_last_failure_error_on_superseding_outcomes(kanban_home):
     """``_end_run`` itself clears the stale stamp for every superseding outcome, not only
     on ``complete_task`` — the fix's second half (#119070 follow-up)."""
     with kbc.connect() as conn:
-        for outcome in sorted(kb._SUPERSEDING_RUN_OUTCOMES):
+        # Literal list, not the module set: membership is pinned separately below.
+        for outcome in ("blocked", "changes_requested", "completed", "review_requested"):
             tid = kb.create_task(conn, title=f"clear-{outcome}", assignee="a")
             kb.claim_task(conn, tid)
-            conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", ("stale quota text", tid))
+            conn.execute(
+                "UPDATE tasks SET last_failure_error=?, consecutive_failures=2 WHERE id=?",
+                ("stale quota text", tid),
+            )
+            conn.commit()
+            kb._end_run(conn, tid, outcome=outcome, status=outcome)
+            conn.commit()
+            row = conn.execute(
+                "SELECT last_failure_error, consecutive_failures FROM tasks WHERE id=?", (tid,)
+            ).fetchone()
+            assert row["last_failure_error"] is None, f"outcome={outcome} left a stale stamp"
+            # Decision: text cleared, failure counter deliberately preserved.
+            assert row["consecutive_failures"] == 2, f"outcome={outcome} reset the counter"
+
+
+def test_superseding_run_outcomes_set_is_pinned():
+    """Exact membership; ``cancelled`` has no producer and must stay out (fail-open risk)."""
+    assert kb._SUPERSEDING_RUN_OUTCOMES == frozenset(
+        {"completed", "review_requested", "changes_requested", "blocked"}
+    )
+
+
+def test_end_run_keeps_stamp_for_non_superseding_outcomes():
+    """crashed / rate_limited / gave_up / cancelled must not erase the failure stamp."""
+    with kbc.connect() as conn:
+        for outcome in ("crashed", "rate_limited", "gave_up", "cancelled"):
+            tid = kb.create_task(conn, title=f"keep-{outcome}", assignee="a")
+            kb.claim_task(conn, tid)
+            conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", ("quota text", tid))
             conn.commit()
             kb._end_run(conn, tid, outcome=outcome, status=outcome)
             conn.commit()
             row = conn.execute("SELECT last_failure_error FROM tasks WHERE id=?", (tid,)).fetchone()
-            assert row["last_failure_error"] is None, f"outcome={outcome} left a stale stamp"
+            assert row["last_failure_error"] == "quota text", outcome
 
 
 @pytest.mark.parametrize(

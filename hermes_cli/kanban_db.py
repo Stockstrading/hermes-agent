@@ -1859,8 +1859,15 @@ def _append_event(
 # being read as a live blocker. Kept here (not in kanban_db_dispatch) because
 # ``_end_run`` is the single write seam for every outcome and clears the stamp for
 # every caller, not just ``complete_task`` (#119070 follow-up).
+# ``cancelled`` is deliberately NOT a member: no code path writes a ``cancelled``
+# run outcome, and listing a producer-less outcome would silently disable the
+# ``blocker_auth`` guard for any future failure path that starts using it.
+# Failure-counter semantics: only the error TEXT is cleared here;
+# ``consecutive_failures`` is preserved (a review/block handoff is not evidence the
+# pathology cleared, see ``review_task``/``block_task``). The original error stays
+# on ``task_runs.error`` and in the event log; diagnostics tolerate an empty text.
 _SUPERSEDING_RUN_OUTCOMES = frozenset({
-    "completed", "review_requested", "changes_requested", "blocked", "cancelled",
+    "completed", "review_requested", "changes_requested", "blocked",
 })
 
 

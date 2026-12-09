@@ -1569,7 +1569,7 @@ def check_respawn_guard(
     (quota/auth pattern; the breaker still trips eventually, but only when the
     LATEST run is itself unresolved — a later run landing in
     ``kanban_db._SUPERSEDING_RUN_OUTCOMES`` (``completed``, ``review_requested``,
-    ``changes_requested``, ``blocked``, ``cancelled``) means the stale stamp was
+    ``changes_requested``, ``blocked``) means the stale stamp was
     already superseded and must not park the handoff as a permanent auth blocker,
     #119070 follow-up), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
