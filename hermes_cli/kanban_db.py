@@ -3150,11 +3150,9 @@ def block_task(
     from_review: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
-    :func:`_route_block`). ``from_review=True`` also accepts a ``review`` card in
-    the same transaction (the dispatcher's review cost gate parks it for the
-    owner). It is recorded with ``source_status='ready'``, so ``unblock_task``
-    lands it in ``ready``; two writes (review -> ready, then block) would leave it
-    claimable as ``ready`` in between. ``kind='dependency'`` with no incomplete parent is
+    :func:`_route_block`). ``from_review=True`` also blocks a ``review`` card in ONE
+    write (review cost gate), so it is never claimable as ``ready`` in between; it
+    unblocks to ``ready``. ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
     promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
@@ -3951,34 +3949,6 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
 
 # --- Stats + SLA helpers ---
 
-def board_stats(conn: sqlite3.Connection) -> dict:
-    """Per-status + per-assignee counts and the oldest ``ready`` age (staleness signal)."""
-    by_status: dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT status, COUNT(*) AS n FROM tasks "
-        "WHERE status != 'archived' GROUP BY status"
-    ):
-        by_status[row["status"]] = int(row["n"])
-
-    by_assignee = _counts_by_assignee(conn)
-
-    oldest_row = conn.execute(
-        "SELECT MIN(created_at) AS ts FROM tasks WHERE status = 'ready'"
-    ).fetchone()
-    now = int(time.time())
-    oldest_ready_age = (
-        (now - int(oldest_row["ts"]))
-        if oldest_row and oldest_row["ts"] is not None else None
-    )
-
-    return {
-        "by_status": by_status,
-        "by_assignee": by_assignee,
-        "oldest_ready_age_seconds": oldest_ready_age,
-        "now": now,
-    }
-
-
 def _counts_by_assignee(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
     """``{assignee: {status: n}}`` over non-archived tasks."""
     counts: dict[str, dict[str, int]] = {}
@@ -4238,6 +4208,7 @@ from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,
     board_metadata_path,
+    board_stats,
     create_board,
     list_boards,
     read_board_metadata,

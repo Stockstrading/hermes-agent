@@ -16,7 +16,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_review_gate as krg
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -52,14 +52,14 @@ def test_standalone_review_cards_count_every_paid_outcome_toward_cap(kanban_home
     all count: the cap is reached after ``_REVIEW_ROUND_CAP`` of them."""
     pr = "candle-api#77701"
     outcomes = ["completed", "blocked", "review_requested", "changes_requested"]
-    assert len(outcomes) >= kbd._REVIEW_ROUND_CAP
+    assert len(outcomes) >= krg._REVIEW_ROUND_CAP
     with kbc.connect() as conn:
         tid = _review_card(conn, pr)
         now = int(time.time())
-        for i, outcome in enumerate(outcomes[: kbd._REVIEW_ROUND_CAP]):
+        for i, outcome in enumerate(outcomes[: krg._REVIEW_ROUND_CAP]):
             _run(conn, _review_card(conn, pr), outcome=outcome, start=now - 10000 + i * 1000)
-        assert len(kbd._review_verdict_runs(conn, "reviewer", {pr})) == kbd._REVIEW_ROUND_CAP
-        assert kbd._review_cost_gate(conn, tid, "reviewer", dry_run=True) == "review_round_cap"
+        assert len(krg._paid_review_runs(conn, "reviewer", {pr})) == krg._REVIEW_ROUND_CAP
+        assert krg._review_cost_gate(conn, tid, "reviewer", dry_run=True) == "review_round_cap"
 
 
 def test_short_runs_and_non_review_outcomes_do_not_count(kanban_home: Path) -> None:
@@ -71,11 +71,11 @@ def test_short_runs_and_non_review_outcomes_do_not_count(kanban_home: Path) -> N
         now = int(time.time())
         for i, outcome in enumerate(["crashed", "reclaimed", "rate_limited", "scheduled"]):
             _run(conn, _review_card(conn, pr), outcome=outcome, start=now - 10000 + i * 1000)
-        for i in range(kbd._REVIEW_ROUND_CAP):
+        for i in range(krg._REVIEW_ROUND_CAP):
             _run(conn, _review_card(conn, pr), outcome="completed", start=now - 5000 + i * 100,
-                 duration=kbd._REVIEW_MIN_RUN_SECONDS - 1)
-        assert kbd._review_verdict_runs(conn, "reviewer", {pr}) == []
-        assert kbd._review_cost_gate(conn, tid, "reviewer", dry_run=True) is None
+                 duration=krg._REVIEW_MIN_RUN_SECONDS - 1)
+        assert krg._paid_review_runs(conn, "reviewer", {pr}) == []
+        assert krg._review_cost_gate(conn, tid, "reviewer", dry_run=True) is None
 
 
 def test_delta_context_skips_newer_block_without_findings(kanban_home: Path) -> None:
@@ -91,7 +91,7 @@ def test_delta_context_skips_newer_block_without_findings(kanban_home: Path) -> 
         })
         _run(conn, _review_card(conn, pr), outcome="blocked", start=now - 5000)
         _run(conn, _review_card(conn, pr), outcome="review_requested", start=now - 3000)
-        ctx = kbd.build_round_delta_context(conn, tid, "reviewer")
+        ctx = krg.build_round_delta_context(conn, tid, "reviewer")
         assert ctx is not None
         assert f"Diff since reviewed SHA: {SHA_A}" in ctx
         assert "[MAJOR] x.py:3 F1" in ctx
@@ -109,7 +109,7 @@ def test_delta_context_uses_newer_block_that_stored_findings(kanban_home: Path) 
              metadata={"reviewed_sha": SHA_A})
         _run(conn, _review_card(conn, pr), outcome="blocked", start=now - 5000,
              metadata={"reviewed_sha": SHA_B, "findings": ["MAJOR: y.py:9 missing guard"]})
-        ctx = kbd.build_round_delta_context(conn, tid, "reviewer")
+        ctx = krg.build_round_delta_context(conn, tid, "reviewer")
         assert ctx is not None
         assert f"Diff since reviewed SHA: {SHA_B}" in ctx
         assert "- MAJOR: y.py:9 missing guard" in ctx
@@ -124,5 +124,5 @@ def test_delta_context_is_none_when_no_prior_run_was_a_verdict(kanban_home: Path
         now = int(time.time())
         _run(conn, _review_card(conn, pr), outcome="blocked", start=now - 9000)
         _run(conn, _review_card(conn, pr), outcome="review_requested", start=now - 5000)
-        assert len(kbd._review_verdict_runs(conn, "reviewer", {pr})) == 2
-        assert kbd.build_round_delta_context(conn, tid, "reviewer") is None
+        assert len(krg._paid_review_runs(conn, "reviewer", {pr})) == 2
+        assert krg.build_round_delta_context(conn, tid, "reviewer") is None

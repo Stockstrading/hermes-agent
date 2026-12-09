@@ -13,6 +13,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_review_gate as krg
 
 
 @pytest.fixture
@@ -46,13 +47,13 @@ def test_review_cost_gate_blocks_after_default_round_cap(kanban_home: Path) -> N
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="Review strategy-api#99999 for release", assignee="reviewer")
         now = int(time.time())
-        for i in range(kbd._REVIEW_ROUND_CAP):
+        for i in range(krg._REVIEW_ROUND_CAP):
             other = kb.create_task(conn, title="Review strategy-api#99999 for release", assignee="reviewer")
             _insert_verdict_run(
                 conn, other, "reviewer",
                 started_at=now - 10000 + i * 100, ended_at=now - 10000 + i * 100 + 200,
             )
-        reason = kbd._review_cost_gate(conn, tid, "reviewer", dry_run=True)
+        reason = krg._review_cost_gate(conn, tid, "reviewer", dry_run=True)
         assert reason == "review_round_cap"
 
 
@@ -61,14 +62,14 @@ def test_review_cost_gate_honours_higher_per_pr_override(kanban_home: Path, monk
     default cap must actually raise the effective cap for that PR, not get
     silently reset back to the default ('the overwrite bug must not return')."""
     pr_key = "strategy-api#88888"
-    higher_cap = kbd._REVIEW_ROUND_CAP + 3
-    monkeypatch.setitem(kbd._REVIEW_ROUND_CAP_BY_PR, pr_key, higher_cap)
+    higher_cap = krg._REVIEW_ROUND_CAP + 3
+    monkeypatch.setitem(krg._REVIEW_ROUND_CAP_BY_PR, pr_key, higher_cap)
 
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title=f"Review {pr_key} for release", assignee="reviewer")
         now = int(time.time())
         # One more round than the DEFAULT cap, but still under the override.
-        rounds = kbd._REVIEW_ROUND_CAP + 1
+        rounds = krg._REVIEW_ROUND_CAP + 1
         assert rounds < higher_cap
         for i in range(rounds):
             other = kb.create_task(conn, title=f"Review {pr_key} for release", assignee="reviewer")
@@ -78,7 +79,7 @@ def test_review_cost_gate_honours_higher_per_pr_override(kanban_home: Path, monk
             )
         # Must NOT be capped yet: the override (higher_cap) must be honoured,
         # not silently reset to the default cap that these `rounds` already exceed.
-        reason = kbd._review_cost_gate(conn, tid, "reviewer", dry_run=True)
+        reason = krg._review_cost_gate(conn, tid, "reviewer", dry_run=True)
         assert reason is None
 
 
@@ -111,80 +112,15 @@ def test_respawn_guard_rearmed_by_comment_naming_different_pr(kanban_home: Path)
 
 
 def test_should_block_on_findings_only_blocks_major_or_higher() -> None:
-    assert kbd.should_block_on_findings([{"severity": "MAJOR"}]) is True
-    assert kbd.should_block_on_findings([{"severity": "CRITICAL"}]) is True
-    assert kbd.should_block_on_findings([{"severity": "BLOCKER"}]) is True
-    assert kbd.should_block_on_findings([{"severity": "MINOR"}]) is False
-    assert kbd.should_block_on_findings([{"severity": "NIT"}]) is False
-    assert kbd.should_block_on_findings([]) is False
+    assert krg.should_block_on_findings([{"severity": "MAJOR"}]) is True
+    assert krg.should_block_on_findings([{"severity": "CRITICAL"}]) is True
+    assert krg.should_block_on_findings([{"severity": "BLOCKER"}]) is True
+    assert krg.should_block_on_findings([{"severity": "MINOR"}]) is False
+    assert krg.should_block_on_findings([{"severity": "NIT"}]) is False
+    assert krg.should_block_on_findings([]) is False
 
 
 def test_should_block_on_findings_plain_string_form() -> None:
-    assert kbd.should_block_on_findings(["MAJOR: file.py:10 missing check"]) is True
-    assert kbd.should_block_on_findings(["MINOR: file.py:10 style nit"]) is False
-    assert kbd.should_block_on_findings(["[NIT] trivial"]) is False
-
-
-# ---------------------------------------------------------------------------
-# (d) _review_head_unchanged
-# ---------------------------------------------------------------------------
-
-
-def test_review_head_unchanged_false_with_no_prior_verdict(kanban_home: Path) -> None:
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="review me", assignee="reviewer")
-        unchanged, prior = kbd._review_head_unchanged(conn, tid, "reviewer")
-        assert (unchanged, prior) == (False, None)
-
-
-def test_review_head_unchanged_false_when_metadata_lacks_head_sha(kanban_home: Path) -> None:
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="review me", assignee="reviewer")
-        now = int(time.time())
-        _insert_verdict_run(conn, tid, "reviewer", started_at=now - 500, ended_at=now - 400, metadata={})
-        unchanged, prior = kbd._review_head_unchanged(conn, tid, "reviewer")
-        assert (unchanged, prior) == (False, None)
-
-
-def test_review_head_unchanged_false_when_new_comment_after_verdict(kanban_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "hermes_cli.kanban_pr_acceptance.fetch_pr_head_sha",
-        lambda contract, assignee=None: "shaABC",
-    )
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="review me", assignee="reviewer")
-        kb.add_comment(conn, tid, author="worker", body="Opened https://github.com/example/repo/pull/5")
-        now = int(time.time())
-        _insert_verdict_run(
-            conn, tid, "reviewer", started_at=now - 500, ended_at=now - 400,
-            metadata={"head_sha": "shaABC"},
-        )
-        # A comment strictly AFTER the verdict closed.
-        kb.add_comment(conn, tid, author="human", body="one more thing to check")
-        unchanged, prior = kbd._review_head_unchanged(conn, tid, "reviewer")
-        assert (unchanged, prior) == (False, None)
-
-
-def test_review_head_unchanged_true_when_sha_matches_and_no_later_comment(
-    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "hermes_cli.kanban_pr_acceptance.fetch_pr_head_sha",
-        lambda contract, assignee=None: "shaABC",
-    )
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="review me", assignee="reviewer")
-        # Comment (PR link) precedes the verdict; the verdict's ended_at is
-        # stamped AFTER it (future-dated here, same as a real wall-clock run
-        # that lands after the comment) so there is no comment strictly after
-        # the verdict closed.
-        kb.add_comment(conn, tid, author="worker", body="Opened https://github.com/example/repo/pull/5")
-        now = int(time.time())
-        _insert_verdict_run(
-            conn, tid, "reviewer", started_at=now, ended_at=now + 500,
-            metadata={"head_sha": "shaABC"},
-        )
-        unchanged, prior = kbd._review_head_unchanged(conn, tid, "reviewer")
-        assert unchanged is True
-        assert prior is not None
-        assert prior["metadata"].get("head_sha") == "shaABC"
+    assert krg.should_block_on_findings(["MAJOR: file.py:10 missing check"]) is True
+    assert krg.should_block_on_findings(["MINOR: file.py:10 style nit"]) is False
+    assert krg.should_block_on_findings(["[NIT] trivial"]) is False

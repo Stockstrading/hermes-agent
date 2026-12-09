@@ -17,6 +17,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_review_gate as krg
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def test_round_cap_block_of_review_card_is_never_claimable(kanban_home: Path, mo
         tid = kb.create_task(conn, title=f"Review {pr} round 5", assignee="reviewer")
         _set_status(conn, tid, "review")
         now = int(time.time())
-        for i in range(kbd._REVIEW_ROUND_CAP):
+        for i in range(krg._REVIEW_ROUND_CAP):
             prior = kb.create_task(conn, title=f"Review {pr}", assignee="reviewer")
             _insert_verdict_run(conn, prior, "reviewer", started_at=now - 10000 + i * 300,
                                 ended_at=now - 10000 + i * 300 + 200)
@@ -74,7 +75,7 @@ def test_round_cap_block_of_review_card_is_never_claimable(kanban_home: Path, mo
         monkeypatch.setattr(kb, "block_task", probe_then_block)
         monkeypatch.setattr(kb, "_end_or_synthesize_run", probe_inside_txn)
 
-        assert kbd._review_cost_gate(conn, tid, "reviewer", dry_run=False) == "review_round_cap"
+        assert krg._review_cost_gate(conn, tid, "reviewer", dry_run=False) == "review_round_cap"
 
         assert "ready" not in seen, seen
         assert seen and set(seen) == {"review"}
@@ -102,11 +103,11 @@ def test_two_dispatchers_same_pr_exactly_one_reviewer_claims(kanban_home: Path, 
             _set_status(a, tid, lane)
 
         # The check half of the race: neither card is running yet, both pass.
-        assert kbd._review_cost_gate(a, x, "reviewer", dry_run=True) is None
-        assert kbd._review_cost_gate(b, y, "reviewer", dry_run=True) is None
+        assert krg._review_cost_gate(a, x, "reviewer", dry_run=True) is None
+        assert krg._review_cost_gate(b, y, "reviewer", dry_run=True) is None
         # Replay those (now stale) verdicts in the claim half.
-        monkeypatch.setattr(kbd, "_review_cost_gate", lambda *_a, **_k: None)
-        monkeypatch.setattr(kbd, "_review_head_unchanged", lambda *_a, **_k: (False, None))
+        monkeypatch.setattr(krg, "_review_cost_gate", lambda *_a, **_k: None)
+        monkeypatch.setattr(krg, "_review_head_unchanged", lambda *_a, **_k: (False, None))
 
         spawned: list = []
 
