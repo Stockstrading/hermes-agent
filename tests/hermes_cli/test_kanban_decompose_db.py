@@ -92,30 +92,27 @@ def test_decompose_records_audit_comment_and_event(kanban_home):
 
 
 def test_system_prompt_has_small_pr_split_rule():
-    """Regression guard for ADR-026 §5: the pre-code split-rule paragraph
-    must stay present in the decomposer's system prompt, in the preference
-    order the ADR specifies. Catches an accidental edit/drop of the
-    paragraph, not its exact wording.
-    """
-    prompt = decomp._SYSTEM_PROMPT
+    """The decomposer prompt keeps the small-PR split rule, its seam order,
+    and the limits that stop it from over-splitting: code-change tasks only,
+    never above the 2-6 task cap, never over the single-unit case."""
+    prompt = " ".join(decomp._SYSTEM_PROMPT.split())
 
     assert "400 changed app-code lines" in prompt
-    assert "schema/contract" in prompt
-    assert "wiring/flag-flip" in prompt
-    assert "cleanup/refactor" in prompt
+    assert "for code-change tasks only" in prompt
 
     # Preference order: refactor -> schema -> flag-off behaviour -> wiring -> cleanup.
     order_markers = [
-        "pure refactor/move",
-        "schema or contract change",
-        "behaviour gated behind a flag",
-        "the wiring/flag-flip that turns it on",
+        "(1) pure refactor/move",
+        "(2) schema or contract change",
+        "(3) behaviour gated behind a flag",
+        "(4) the wiring/flag-flip that turns it on",
         "(5) cleanup.",
     ]
     positions = [prompt.index(marker) for marker in order_markers]
     assert positions == sorted(positions)
 
     assert "Tests travel with the code they test" in prompt
-    assert "Docs/ADR writing is its own" in prompt
     assert "independently mergeable" in prompt
-
+    assert "never overrides the 2-6 task rule" in prompt
+    assert "single-unit case" in prompt
+    assert "When in doubt, split" not in prompt

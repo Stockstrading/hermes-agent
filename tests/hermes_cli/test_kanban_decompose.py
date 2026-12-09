@@ -257,13 +257,11 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
 
 
 def test_decompose_schema_endpoint_ui_task_fans_into_ordered_children(kanban_home):
-    """ADR-026 §10: a task describing a schema change + new endpoint + UI
-    screen should fan into >=3 ordered children (refactor/schema -> wiring
-    -> UI), each independently mergeable. The split order itself is an LLM
-    judgement call the prompt only advises on (§5) — this test proves the
-    decompose plumbing honours whatever ordered split the LLM returns: child
-    count >=3, parent edges express the stated sequence, and no two
-    independent-by-design tasks are forced to share a parent edge."""
+    """A three-step ordered split (schema -> endpoint -> UI) returned by the
+    LLM is created as a chain: the split itself is an LLM judgement the
+    prompt only advises on, so this proves the plumbing keeps the order the
+    LLM asked for. Each child's parent edge is exactly the previous child,
+    and only the head of the chain is ready."""
     with kbc.connect() as conn:
         tid = kb.create_task(
             conn,
@@ -314,4 +312,6 @@ def test_decompose_schema_endpoint_ui_task_fans_into_ordered_children(kanban_hom
     assert children[0].assignee == "backend-dev"
     assert children[2].assignee == "frontend-dev"
 
-
+    with kbc.connect() as conn:
+        edges = [kb.parent_ids(conn, cid) for cid in outcome.child_ids]
+    assert edges == [[], [outcome.child_ids[0]], [outcome.child_ids[1]]]
