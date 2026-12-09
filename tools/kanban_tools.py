@@ -877,7 +877,12 @@ def _parse_scheduled_until(reason: Optional[str]) -> Optional[int]:
     ``schedule_task``'s ``resume_at``. ``None`` (no marker, or an
     unparsable timestamp logged and ignored) keeps the legacy
     park-forever behaviour — a malformed marker must never silently drop
-    the task into dispatchable 'ready' immediately."""
+    the task into dispatchable 'ready' immediately.
+
+    Two accepted-but-risky inputs are logged instead of rejected: a
+    timestamp with no zone is read as UTC (not host-local time), and a
+    timestamp already in the past is returned as-is, so the task wakes on
+    the next dispatcher tick."""
     if not reason:
         return None
     m = _SCHEDULED_UNTIL_RE.search(reason)
@@ -892,8 +897,18 @@ def _parse_scheduled_until(reason: Optional[str]) -> Optional[int]:
         logger.warning("kanban_schedule: unparsable SCHEDULED_UNTIL marker %r, ignoring", raw)
         return None
     if dt.tzinfo is None:
+        logger.warning(
+            "kanban_schedule: SCHEDULED_UNTIL %r has no timezone, reading it as UTC "
+            "(give Z or an explicit offset)", raw)
         dt = dt.replace(tzinfo=UTC)
-    return int(dt.timestamp())
+    epoch = int(dt.timestamp())
+    if epoch <= time.time():
+        # Accepted on purpose (clock skew, "wake me now"), but a typo'd year would
+        # otherwise park -> wake on the next tick -> park again with no trace.
+        logger.warning(
+            "kanban_schedule: SCHEDULED_UNTIL %r is in the past; the task wakes at "
+            "the next dispatcher tick", raw)
+    return epoch
 
 
 @_kanban_handler("kanban_schedule")

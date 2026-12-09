@@ -19,6 +19,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from dataclasses import field
@@ -1575,11 +1576,30 @@ def _full_sha(value: Any) -> Optional[str]:
     return None
 
 
+# Resolved PR heads, keyed by (task_id, PR URL) -> (expires_at monotonic, sha|None).
+# A deduped review card never leaves ``review``, so without this every tick runs a
+# synchronous ``gh api graphql`` (up to 30 s) per stuck card, twice (the capacity
+# check and the dispatch itself), inside the tick lock. A hung GitHub would stall
+# every spawn. A failure (``None``) is cached too, but briefly, so a hung API is
+# not re-probed on every tick either. Worst case the dedup acts on a head up to
+# ``_PR_HEAD_TTL`` seconds old; it only ever suppresses a review the verdict
+# already covers, and fails open to a fresh review once the entry expires.
+_PR_HEAD_TTL = 90.0
+_PR_HEAD_FAIL_TTL = 30.0
+_PR_HEAD_CACHE_MAX = 256
+_PR_HEAD_CACHE: dict[tuple[str, str], tuple[float, Optional[str]]] = {}
+_PR_HEAD_CACHE_LOCK = threading.Lock()
+
+
 def _current_pr_head_sha(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """The PR's REAL current head, resolved from GitHub itself — never from
     caller-supplied run metadata. ``None`` when the task has no published PR
     contract or the resolution fails (private repo, API error, malformed
     URL): callers must treat ``None`` as unknown, never as a match.
+
+    The answer is cached per (task, PR URL) for ``_PR_HEAD_TTL`` seconds
+    (``_PR_HEAD_FAIL_TTL`` when unresolved) so a deduped card does not cost a
+    GitHub round trip on every dispatcher tick.
     """
     from hermes_cli.kanban_pr_acceptance import _PR, resolve_pr_head_sha
 
@@ -1589,7 +1609,21 @@ def _current_pr_head_sha(conn: sqlite3.Connection, task_id: str) -> Optional[str
     contract = _kb._row_get(row, "completion_contract")
     if not isinstance(contract, str) or not _PR.fullmatch(contract):
         return None
-    return resolve_pr_head_sha(contract, assignee=_kb._row_get(row, "assignee"))
+    key = (task_id, contract)
+    now = time.monotonic()
+    with _PR_HEAD_CACHE_LOCK:
+        hit = _PR_HEAD_CACHE.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    sha = resolve_pr_head_sha(contract, assignee=_kb._row_get(row, "assignee"))
+    expires = time.monotonic() + (_PR_HEAD_TTL if sha is not None else _PR_HEAD_FAIL_TTL)
+    with _PR_HEAD_CACHE_LOCK:
+        if len(_PR_HEAD_CACHE) >= _PR_HEAD_CACHE_MAX:
+            stale = [k for k, (exp, _) in _PR_HEAD_CACHE.items() if exp <= now]
+            for k in stale or list(_PR_HEAD_CACHE)[: _PR_HEAD_CACHE_MAX // 2]:
+                _PR_HEAD_CACHE.pop(k, None)
+        _PR_HEAD_CACHE[key] = (expires, sha)
+    return sha
 
 
 def _review_respawn_is_redundant(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -1608,6 +1642,17 @@ def _review_respawn_is_redundant(conn: sqlite3.Connection, task_id: str) -> bool
     full 40-char SHA, and must equal the PR's GitHub-resolved current head —
     anything short of that (malformed, absent, mismatched, or the real head
     unresolvable) fails OPEN to a fresh review, never closed to dedup.
+
+    Scope and how to force a re-review. The key is the head SHA only: the
+    dedup knows nothing about CI results, labels or the PR body. An
+    implementer who fixes a ``changes_requested`` verdict WITHOUT a new commit
+    (edits the PR body, re-adds a label, waits for CI) and re-requests review
+    with the same ``head_sha`` and no ``findings`` is suppressed, and the only
+    trace is a ``respawn_guarded`` event. To force a review: report
+    ``findings`` on the handoff, omit ``head_sha``, or name a different one.
+    It only works for cards whose ``completion_contract`` is a PR URL: a
+    ``local-only`` or ``OWNER/REPO`` contract has no PR to resolve, so the
+    head is unknown and the guard never fires.
     """
     requested = conn.execute(
         "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'review_requested' "
@@ -2206,9 +2251,18 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # Once per streak: a guard that holds for hours (``head_sha_unchanged`` never
+        # leaves the review lane) would otherwise append one row per tick, ~1440 per
+        # card per day. A repeat is written only when something else happened on the
+        # card since, or the reason changed.
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if (last is None or last["kind"] != "respawn_guarded"
+                        or last["payload"] != _kb._json_or_null({"reason": guard_reason})):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     def _count_spawn(name: str) -> None:

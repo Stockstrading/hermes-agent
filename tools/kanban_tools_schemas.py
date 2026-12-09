@@ -211,7 +211,12 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
         "``SCHEDULED_UNTIL=<ISO8601>`` wake-up marker in ``reason`` elapses — "
         "the dispatcher auto-promotes the task back to 'ready' at that time. "
         "Omitting the marker keeps the legacy park-forever behaviour (human "
-        "unblock only)."
+        "unblock only). Timestamps: always give ``Z`` or an explicit UTC "
+        "offset (``2026-12-09T14:00:00Z``, ``...+02:00``). A timestamp "
+        "without one is read as UTC, NOT as the host's local time, so a "
+        "local-time value wakes hours late or early. A timestamp already in "
+        "the past is accepted and wakes at the next dispatcher tick (a "
+        "warning is logged), so check the year."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -251,7 +256,11 @@ KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
             "type": "object",
             "description": (
                 "Optional structured handoff facts for the reviewer, such "
-                "as changed_files, tests_run, commit, or decisions."
+                "as changed_files, tests_run, commit, or decisions. Passing "
+                "the same full ``head_sha`` as the last changes_requested "
+                "verdict, with no ``findings``, while it is still the PR's "
+                "head, is deduped: no new review is spawned (see "
+                "kanban_request_changes ``metadata``)."
             ),
             "additionalProperties": True,
         },
@@ -299,7 +308,16 @@ KANBAN_REQUEST_CHANGES_SCHEMA = _schema(
                 "``head_sha`` key (the 40-char PR head commit SHA you "
                 "reviewed) so the dispatcher can skip a redundant "
                 "re-review on a later tick when the head SHA hasn't moved "
-                "and no new findings exist."
+                "and no new findings exist. Dedup rule: the implementer "
+                "re-requesting review with the SAME full ``head_sha`` and "
+                "no ``findings``, while that SHA is still the PR's real head "
+                "on GitHub, gets NO new review (only a ``respawn_guarded`` "
+                "event). It keys on the SHA alone: fixing the PR body, a "
+                "label or CI without a new commit does not trigger a "
+                "re-review. To force one, push a new commit, pass a "
+                "different ``head_sha``, or pass ``findings``. It only "
+                "applies to cards whose completion_contract is a PR URL; "
+                "``local-only`` and ``OWNER/REPO`` cards are never deduped."
             ),
             "additionalProperties": True,
         },

@@ -1074,3 +1074,100 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+# --- head_sha dedup: bounded GitHub cost and bounded event spam (PR #11 round 3) ---
+
+@pytest.fixture(autouse=True)
+def _clear_pr_head_cache():
+    kbd._PR_HEAD_CACHE.clear()
+    yield
+    kbd._PR_HEAD_CACHE.clear()
+
+
+def _deduped_review_card(conn, monkeypatch, *, title="deduped"):
+    """A review-lane card the head_sha dedup holds: same SHA twice, no findings."""
+    import hermes_cli.kanban_pr_acceptance as pr_acceptance
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    sha = "e" * 40
+    calls: list[str] = []
+
+    def _resolve(url, assignee=None):
+        calls.append(url)
+        return sha
+
+    monkeypatch.setattr(pr_acceptance, "resolve_pr_head_sha", _resolve)
+    tid = kb.create_task(conn, title=title, assignee="dev",
+                         completion_contract="https://github.com/acme/widgets/pull/12")
+    claimed = kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="first", reviewer="reviewer",
+                             metadata={"head_sha": sha}, expected_run_id=claimed.current_run_id)
+    rclaim = kb.claim_review_task(conn, tid)
+    assert kb.request_changes(conn, tid, reason="fix", expected_run_id=rclaim.current_run_id,
+                              metadata={"head_sha": sha, "findings": ["x"]})[0]
+    again = kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="same commit", reviewer="reviewer",
+                             metadata={"head_sha": sha}, expected_run_id=again.current_run_id)
+    return tid, calls
+
+
+def test_head_resolution_is_cached_across_guard_calls(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deduped card is checked twice per tick (capacity check + dispatch) on every
+    tick: GitHub must be asked once per TTL, not once per call."""
+    with kbc.connect() as conn:
+        tid, calls = _deduped_review_card(conn, monkeypatch)
+        for _ in range(5):
+            assert kbd.check_respawn_guard(conn, tid, lane="review") == "head_sha_unchanged"
+        assert len(calls) == 1
+
+        # Expired entry -> resolved again (a moved head must be noticed).
+        monkeypatch.setattr(kbd, "_PR_HEAD_TTL", 0.0)
+        kbd._PR_HEAD_CACHE.clear()
+        kbd.check_respawn_guard(conn, tid, lane="review")
+        kbd.check_respawn_guard(conn, tid, lane="review")
+        assert len(calls) == 3
+
+
+def test_failed_head_resolution_is_cached_briefly_and_fails_open(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung/denied GitHub (None) is not re-probed on every call, and still means
+    'unknown' -> a fresh review, never a dedup."""
+    import hermes_cli.kanban_pr_acceptance as pr_acceptance
+
+    with kbc.connect() as conn:
+        tid, calls = _deduped_review_card(conn, monkeypatch)
+        kbd._PR_HEAD_CACHE.clear()
+        calls.clear()
+        monkeypatch.setattr(pr_acceptance, "resolve_pr_head_sha",
+                            lambda *a, **k: calls.append(1))  # returns None
+        for _ in range(4):
+            assert kbd.check_respawn_guard(conn, tid, lane="review") is None
+        assert len(calls) == 1
+
+
+def test_repeat_respawn_guarded_event_is_written_once_per_streak(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A guard that holds for hours must not add a respawn_guarded row every tick;
+    a new event on the card (or a different reason) starts a new streak."""
+    spawned: list[str] = []
+    with kbc.connect() as conn:
+        tid, _calls = _deduped_review_card(conn, monkeypatch)
+        for _ in range(4):
+            res = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append("x"))
+            assert dict(res.respawn_guarded).get(tid) == "head_sha_unchanged"
+        assert not spawned
+        assert _events(conn, tid, "respawn_guarded") == [
+            ("respawn_guarded", {"reason": "head_sha_unchanged"})]
+
+        # Something else happens on the card -> the next tick is worth one more row.
+        kb.add_comment(conn, tid, author="dev", body="still the same commit")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append("x"))
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append("x"))
+        assert len(_events(conn, tid, "respawn_guarded")) == 2
+        assert not spawned

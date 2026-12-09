@@ -1761,3 +1761,54 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+def test_parse_scheduled_until_naive_timestamp_is_utc_and_warns(caplog):
+    """Pins and warns on the 'naive = UTC' rule the schema documents: a host-local
+    time without Z/offset is read as UTC, not as local time."""
+    import calendar
+    import logging
+    from tools.kanban_tools import _parse_scheduled_until
+
+    with caplog.at_level(logging.WARNING, logger="tools.kanban_tools"):
+        got = _parse_scheduled_until("SCHEDULED_UNTIL=2999-12-09T14:00:00")
+    assert got == calendar.timegm((2999, 12, 9, 14, 0, 0, 0, 0, 0))
+    assert any("no timezone" in r.getMessage() for r in caplog.records)
+
+
+def test_parse_scheduled_until_past_timestamp_is_accepted_with_warning(caplog):
+    """A typo'd year is accepted (wakes next tick) but never silently."""
+    import logging
+    from tools.kanban_tools import _parse_scheduled_until
+
+    with caplog.at_level(logging.WARNING, logger="tools.kanban_tools"):
+        assert _parse_scheduled_until("SCHEDULED_UNTIL=1999-01-01T00:00:00Z") == 915148800
+    assert any("in the past" in r.getMessage() for r in caplog.records)
+
+
+def test_parse_scheduled_until_future_utc_timestamp_does_not_warn(caplog):
+    import logging
+    from tools.kanban_tools import _parse_scheduled_until
+
+    with caplog.at_level(logging.WARNING, logger="tools.kanban_tools"):
+        assert _parse_scheduled_until("SCHEDULED_UNTIL=2999-12-09T14:00:00+02:00") is not None
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_schedule_schema_documents_naive_utc_and_past_timestamps():
+    from tools.kanban_tools_schemas import KANBAN_SCHEDULE_SCHEMA
+
+    text = KANBAN_SCHEDULE_SCHEMA["description"]
+    assert "read as UTC" in text and "explicit UTC offset" in text
+    assert "already in the past" in text
+
+
+def test_head_sha_dedup_rule_is_documented_in_review_schemas():
+    from tools.kanban_tools_schemas import (
+        KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA)
+
+    changes = KANBAN_REQUEST_CHANGES_SCHEMA["parameters"]["properties"]["metadata"]["description"]
+    assert "SAME full ``head_sha``" in changes and "``findings``" in changes
+    assert "local-only" in changes
+    review = KANBAN_REQUEST_REVIEW_SCHEMA["parameters"]["properties"]["metadata"]["description"]
+    assert "head_sha" in review
