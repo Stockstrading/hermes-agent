@@ -1262,9 +1262,9 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# PR12 release-gate round-7 MAJOR 2 / MINOR 2 — dragging an escalated triage
-# card to "ready" must resolve the block_loop_detected escalation through the
-# same authenticated-provenance path the CLI uses, not bypass it.
+# PR12 release-gate round 8 MAJOR 2 / MINOR — the dashboard must neither resolve
+# nor bypass a block_loop_detected escalation, on any target status; the data
+# layer (recompute_ready) refuses too.
 # ---------------------------------------------------------------------------
 
 
@@ -1287,22 +1287,57 @@ def _escalated_triage_task(conn) -> str:
     return tid
 
 
-def test_dashboard_drag_to_ready_resolves_escalation(client):
-    """Round-7: before this, dragging an escalated triage card to 'ready' fell
-    through to `_set_status_direct`, leaving the escalation unresolved while
-    the card became dispatchable again."""
+def _assert_still_escalated_in_triage(tid: str) -> None:
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "triage"
+        assert kb.task_has_unresolved_block_loop(conn, tid)
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "unblocked"
+                    and (e.payload or {}).get("escalation_resolved")]
+
+
+@pytest.mark.parametrize("target", ["ready", "todo"])
+def test_dashboard_drag_off_escalated_triage_card_is_refused(client, target):
+    """Round 8: the dashboard never resolves an escalation (its session token is served
+    to an unauthenticated ``GET /`` on loopback, so it proves no human) and never moves
+    an escalated card out of triage. ``todo`` used to slip past a ``ready``-only check;
+    the 409 names the CLI path instead of returning 200 for a move that did not happen."""
     with kbc.connect() as conn:
         tid = _escalated_triage_task(conn)
 
-    response = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "ready"})
-    assert response.status_code == 200, response.text
+    response = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": target})
+    assert response.status_code == 409, response.text
+    assert f"hermes kanban unblock {tid}" in response.json()["detail"]
+    _assert_still_escalated_in_triage(tid)
 
+
+def test_escalated_card_is_not_promoted_by_the_next_sweep(client):
+    """Round-8 repro: drag to ``todo`` then the dispatcher's ``recompute_ready`` sweep
+    made the card dispatchable with no resolving event. Both halves now refuse."""
     with kbc.connect() as conn:
-        assert not kb.task_has_unresolved_block_loop(conn, tid)
-        events = kb.list_events(conn, tid)
-        unblocked = [e for e in events if e.kind == "unblocked" and (e.payload or {}).get("escalation_resolved")]
-        assert unblocked, [e.kind for e in events]
-        assert unblocked[-1].payload.get("confirmed_by") == "dashboard"
+        tid = _escalated_triage_task(conn)
+    client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "todo"})
+    with kbc.connect() as conn:
+        assert kb.recompute_ready(conn) == 0
+    _assert_still_escalated_in_triage(tid)
+
+
+def test_recompute_ready_never_promotes_an_escalated_todo_row(kanban_home):
+    """Data-layer half on its own: however an escalated row reached ``todo`` (a raw write
+    here, standing in for any caller without the check), the sweep leaves it alone; the
+    same row promotes once ``unblock_task`` records a resolving event."""
+    with kbc.connect() as conn:
+        tid = _escalated_triage_task(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, tid).status == "todo"
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='triage' WHERE id=?", (tid,))
+        assert kb.unblock_task(conn, tid, clear_escalation=True, confirmed_by="cli-tty:test")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
+        assert kb.recompute_ready(conn) == 1
+        assert kb.get_task(conn, tid).status == "ready"
 
 
 def test_dashboard_drag_to_ready_on_plain_triage_card_still_works(client):

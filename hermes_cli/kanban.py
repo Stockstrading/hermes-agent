@@ -1046,7 +1046,7 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
                 return _err(
                     f"cannot clear the human-gated escalation on {names} from a "
                     "non-interactive session; run `hermes kanban unblock` from a real "
-                    "terminal, or resolve it from the dashboard"
+                    "terminal"
                 )
             print(f"The following task(s) carry an unresolved escalation: {names}")
             answer = input("Type 'yes' to confirm clearing the escalation: ").strip().lower()

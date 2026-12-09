@@ -299,7 +299,7 @@ def test_specify_task_reason_names_escalation_landed_during_the_call(kanban_home
 
 
 # ---------------------------------------------------------------------------
-# PR12 release-gate MAJOR 1 — _TITLE_PR_REF_RE requires an explicit "PR"
+# PR12 release-gate MAJOR 1 — a PR reference needs an explicit "PR"
 # marker; a bare hyphenated token + "#N" must never be treated as a PR ref.
 # ---------------------------------------------------------------------------
 
@@ -312,8 +312,12 @@ def test_title_pr_ref_does_not_match_commit_style_hyphenated_token():
     assert spec._card_pr_keys("fix(kanban): block-loop #2 follow-up", None) == set()
 
 
-def test_title_pr_ref_matches_explicit_pr_marker_on_non_hyphenated_repo():
-    assert spec._card_pr_keys("numpy PR #123 bump", None) == {"numpy#123"}
+def test_title_pr_ref_bare_token_mints_no_key_but_survives_verbatim():
+    """Round 8: a bare ``word PR #N`` has no repo evidence, so it mints no key; the
+    rewrite keeps the exact source text instead."""
+    assert spec._card_pr_keys("numpy PR #123 bump", None) == set()
+    new_title, _ = spec._preserve_pr_refs("numpy PR #123 bump", "b", "Bump the dependency", None)
+    assert new_title == "numpy PR #123: Bump the dependency"
 
 
 # ---------------------------------------------------------------------------
@@ -381,14 +385,17 @@ def test_round6_pr_ref_non_letter_prefix_never_starts_a_match(title):
     assert spec._card_pr_keys(title, None) == set()
 
 
-@pytest.mark.parametrize("title,expected", [
-    ("strategy-api PR #528", {"strategy-api#528"}),
-    ("hermes-agent PR #12", {"hermes-agent#12"}),
-    ("numpy PR #123", {"numpy#123"}),
-    ("AI-StockTrading PR #617", {"ai-stocktrading#617"}),
+@pytest.mark.parametrize("title,ref", [
+    ("strategy-api PR #528", "strategy-api PR #528"),
+    ("hermes-agent PR #12", "hermes-agent PR #12"),
+    ("AI-StockTrading PR #617 follow-up", "AI-StockTrading PR #617"),
 ])
-def test_round6_real_repo_pr_refs_still_produce_their_key(title, expected):
-    assert spec._card_pr_keys(title, None) == expected
+def test_round6_repo_shaped_bare_refs_mint_no_key_and_are_kept_verbatim(title, ref):
+    """A repo-shaped bare token is still not evidence (round 8): no key, and a
+    rewrite that drops it gets the exact original text back."""
+    assert spec._card_pr_keys(title, None) == set()
+    new_title, _ = spec._preserve_pr_refs(title, "b", "Tightened", None)
+    assert new_title == f"{ref}: Tightened"
 
 
 # ---------------------------------------------------------------------------
@@ -474,16 +481,53 @@ def test_round7_pr_ref_fabrication_words_produce_no_key(title):
     assert spec._card_pr_keys(title, None) == set()
 
 
-@pytest.mark.parametrize("title,expected", [
-    ("strategy-api PR #528", {"strategy-api#528"}),
-    ("hermes-agent PR #12", {"hermes-agent#12"}),
-    ("numpy PR #123", {"numpy#123"}),
-    ("AI-StockTrading PR #617", {"ai-stocktrading#617"}),
+@pytest.mark.parametrize("title", [
+    # round-8 fabrications measured over the live board titles
+    "Why so PR #14 stalls", "Regressed since PR #137", "make PR #105 green",
+    "smuggles PR #111", "ties PR #97", "synthesize PR #217", "re-do PR #403",
+    "re-cut PR #232", "gitops PR #22", "signal-analytics PR #28",
+    "exec-service PR #301", "devin PR #308",
 ])
-def test_round7_real_repo_pr_refs_still_produce_their_key(title, expected):
-    """The fixture corpus's real-repo half: these must keep working while every
-    fabrication candidate above produces no key."""
-    assert spec._card_pr_keys(title, None) == expected
+def test_round8_no_bare_word_ever_mints_a_key(title):
+    """Any word before ``PR #N``, listed or not, mints no key: only a PR URL or
+    ``owner/repo PR #N`` is evidence."""
+    assert spec._card_pr_keys(title, None) == set()
+
+
+def test_round8_evidence_keys_from_url_and_owner_repo():
+    title = "https://github.com/Stockstrading/etoro-strategy-api/pull/528 and org/open PR #9"
+    assert spec._card_pr_keys(title, None) == {"strategy-api#528", "open#9"}
+
+
+def test_round8_two_refs_with_the_same_number_both_survive():
+    """Round-8 defect 2: de-duplicating by number lost ``Test PR #6``."""
+    old_title = "Capital PR #6 and Test PR #6 sync"
+    new_title, _ = spec._preserve_pr_refs(old_title, "b", "Sync the two changes", None)
+    assert new_title == "Capital PR #6, Test PR #6: Sync the two changes"
+
+
+def test_round8_kept_ref_is_not_prefixed_again():
+    old_title = "Address CodeRabbit comments on PR #45"
+    new_title, _ = spec._preserve_pr_refs(old_title, "b", "Address review comments on PR #45", None)
+    assert new_title == "Address review comments on PR #45"
+
+
+def test_round8_ref_number_prefix_is_not_a_match():
+    """``PR #45`` is not still present just because ``PR #450`` is."""
+    new_title, _ = spec._preserve_pr_refs("Fix PR #45", "b", "Fix PR #450", None)
+    assert new_title == "Fix PR #45: Fix PR #450"
+
+
+def test_round8_url_title_ref_reattached_as_owner_repo_keeps_its_key():
+    old_title = "https://github.com/Stockstrading/strategy-api/pull/329 zero-bid"
+    new_title, _ = spec._preserve_pr_refs(old_title, "b", "Fix the zero-bid loop", None)
+    assert new_title == "Stockstrading/strategy-api PR #329: Fix the zero-bid loop"
+    assert spec._card_pr_keys(new_title, None) == {"strategy-api#329"}
+
+
+def test_round8_body_verbatim_ref_survives_body_rewrite():
+    _, new_body = spec._preserve_pr_refs("t", "Blocked by Capital PR #6.", None, "Rewritten body.")
+    assert new_body == "Rewritten body.\n\n**PR** (kept from the original card): Capital PR #6"
 
 
 def test_round7_capital_and_test_stay_ambiguous_without_owner_qualification():
@@ -501,8 +545,7 @@ def test_round7_verbatim_pr_ref_preserved_even_when_ambiguous():
     still never be silently dropped: _preserve_pr_refs re-attaches it verbatim."""
     old_title = "Capital PR #6: quarterly review"
     new_title, _ = spec._preserve_pr_refs(old_title, "body", "Tightened quarterly review", None)
-    assert new_title is not None
-    assert "PR #6" in new_title
+    assert new_title == "Capital PR #6: Tightened quarterly review"
 
 
 # ---------------------------------------------------------------------------

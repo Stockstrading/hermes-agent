@@ -2122,14 +2122,20 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
+
+    A row with an unresolved ``block_loop_detected`` escalation is never promoted, however
+    it left triage (PR12 round 8: a dashboard drag to ``todo`` used to make it dispatchable
+    on the next sweep with no resolving event). Only ``unblock_task`` resolves it.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     promoted = 0
+    escalated, escalated_params = block_loop_unresolved_clause("tasks")
     with write_txn(conn):
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
-            "FROM tasks WHERE status IN ('todo', 'blocked')"
+            f"FROM tasks WHERE status IN ('todo', 'blocked') AND NOT ({escalated})",
+            escalated_params,
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
@@ -3679,10 +3685,10 @@ def unblock_task(
     - the CLI path (``hermes_cli/kanban.py::_cmd_unblock``), which refuses outright
       unless both stdin/stdout are a real, live TTY and then requires the human to
       type ``yes`` at an interactive prompt right now, in this process, passing
-      ``confirmed_by=f"cli-tty:{author}"``;
-    - the dashboard's authenticated drag-to-ready action (``plugins/kanban/dashboard/
-      plugin_api.py::_drag_to``), passing ``confirmed_by="dashboard"`` -- the human
-      surface MINOR 2 named as able to bypass but never resolve this escalation.
+      ``confirmed_by=f"cli-tty:{author}"``. It is the ONLY resolving surface: the
+      dashboard refuses every move off an escalated triage card instead (round 8:
+      its session token is served to an unauthenticated ``GET /`` on the default
+      loopback bind, so a dashboard request proves no human is present).
 
     The model-facing ``kanban_unblock`` MCP tool (``tools/kanban_tools.py``) calls
     this with the default ``clear_escalation=False`` and so still refuses an
