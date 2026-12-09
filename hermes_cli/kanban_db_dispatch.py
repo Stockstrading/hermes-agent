@@ -923,13 +923,6 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
-
-
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
 # run, so a protocol violation gets a bounded retry before the breaker trips.
 # The budget is a violation-only STREAK (``_protocol_violation_streak``),
@@ -1566,12 +1559,8 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually, but only when the
-    LATEST run is itself unresolved — a later run landing in
-    ``kanban_db._SUPERSEDING_RUN_OUTCOMES`` (``completed``, ``review_requested``,
-    ``changes_requested``, ``blocked``) means the stale stamp was
-    already superseded and must not park the handoff as a permanent auth blocker,
-    #119070 follow-up), then for the
+    (quota/auth pattern; skipped when the latest run is in
+    ``_SUPERSEDING_RUN_OUTCOMES``, #119070 follow-up), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
@@ -1625,12 +1614,8 @@ def check_respawn_guard(
     # benign commands such as ``claude auth status`` (#117097).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    # A later run that already superseded the rate-limit/failure stamp (a review
-    # verdict, a fresh block, or a completion) means the card moved on — the stale
-    # quota/auth text is history, not a live blocker (#119070 follow-up). ``_end_run``
-    # also clears the stamp on these outcomes going forward; this check covers rows
-    # written before that fix shipped, or by any path that bypasses ``_end_run``.
-    superseded = latest_outcome in _kb._SUPERSEDING_RUN_OUTCOMES
+    # Latest run already superseded the stamp (review verdict/block/completion): history, not a blocker.
+    superseded = latest_outcome in _SUPERSEDING_RUN_OUTCOMES
     if err and not superseded and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
@@ -2974,3 +2959,4 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli.kanban_db_run_outcomes import _SUPERSEDING_RUN_OUTCOMES, _error_fingerprint

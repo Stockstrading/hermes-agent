@@ -1853,24 +1853,6 @@ def _append_event(
     )
 
 
-# Outcomes that supersede any earlier failure stamp: once a run ends with one of
-# these, the card has moved on (review handoff, operator verdict, or success) and
-# a stale ``last_failure_error`` from a prior rate-limit/failure requeue must stop
-# being read as a live blocker. Kept here (not in kanban_db_dispatch) because
-# ``_end_run`` is the single write seam for every outcome and clears the stamp for
-# every caller, not just ``complete_task`` (#119070 follow-up).
-# ``cancelled`` is deliberately NOT a member: no code path writes a ``cancelled``
-# run outcome, and listing a producer-less outcome would silently disable the
-# ``blocker_auth`` guard for any future failure path that starts using it.
-# Failure-counter semantics: only the error TEXT is cleared here;
-# ``consecutive_failures`` is preserved (a review/block handoff is not evidence the
-# pathology cleared, see ``review_task``/``block_task``). The original error stays
-# on ``task_runs.error`` and in the event log; diagnostics tolerate an empty text.
-_SUPERSEDING_RUN_OUTCOMES = frozenset({
-    "completed", "review_requested", "changes_requested", "blocked",
-})
-
-
 def _end_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
@@ -1883,11 +1865,8 @@ def _end_run(
     is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
     to end a worker that survived its own terminal transition.
 
-    An outcome in ``_SUPERSEDING_RUN_OUTCOMES`` also clears ``tasks.last_failure_error``:
-    without this, a rate-limited run's stamped quota text survives past the handoff it
-    was meant to be neutral for, and ``check_respawn_guard`` reads it as a live auth/quota
-    blocker on the next tick even though a review verdict or completion already superseded
-    it (#119070 follow-up)."""
+    Outcomes in ``_SUPERSEDING_RUN_OUTCOMES`` also clear the stale ``last_failure_error``.
+    """
     now = int(time.time())
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
@@ -1911,22 +1890,6 @@ def _end_run(
     if outcome in _SUPERSEDING_RUN_OUTCOMES:
         conn.execute("UPDATE tasks SET last_failure_error = NULL WHERE id = ?", (task_id,))
     return run_id
-
-
-def _first_line(text: Optional[str], limit: int) -> str:
-    """First non-blank-stripped line of ``text`` capped at ``limit`` chars; "" when empty."""
-    lines = (text or "").strip().splitlines()
-    return lines[0][:limit] if lines else ""
-
-
-def _opt_int(value: Any) -> Optional[int]:
-    """``int(value)`` or ``None`` when ``value`` is ``None`` (NULL column passthrough)."""
-    return int(value) if value is not None else None
-
-
-def _json_or_null(obj: Any) -> Optional[str]:
-    """JSON text for a payload/metadata column; falsy -> NULL."""
-    return json.dumps(obj, ensure_ascii=False) if obj else None
 
 
 def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -4245,6 +4208,12 @@ from hermes_cli.kanban_db_connect import (
     _INITIALIZED_PATHS,
     init_db,
     write_txn,
+)
+from hermes_cli.kanban_db_run_outcomes import (
+    _SUPERSEDING_RUN_OUTCOMES,
+    _first_line,
+    _json_or_null,
+    _opt_int,
 )
 from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,
