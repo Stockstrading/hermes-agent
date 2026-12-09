@@ -1620,20 +1620,27 @@ _REVIEW_ROUND_CAP_BY_PR = {'strategy-api#431': 6, 'instruments-api#101': 9, 'oke
 _REVIEW_MIN_RUN_SECONDS = 120  # shorter runs are crashes / synthesized block runs
 _REVIEW_LOOKBACK_SECONDS = 0  # 0 = no window: owner caps are absolute ("rounds used + N"); a 30-day window let #237's 14 rounds expire (2026-10-19 owner fix)
 _REVIEW_CAP_MARKER = "review round cap"
-# Quota-stall cap (card t_480b842d, recut per decision 558): a spawn that 429'd or got
-# parked via the resume_at scheduling path (t_36404fba) before producing a verdict costs
-# nothing but still occupies a dispatch slot forever if left uncounted. 3 stalls -> the
-# same owner escalation as a real round cap hit, via its OWN marker so the two caps'
-# "owner unblocked -> one more round" grace windows never bleed into each other. Fixed,
-# no per-PR overrides (nothing has needed one) -- unlike _REVIEW_ROUND_CAP_BY_PR, which
-# stays untouched by this cap.
+# Quota-stall cap (card t_480b842d, recut per decision 558): a spawn that hit a provider
+# quota wall before producing a verdict costs nothing but still occupies a dispatch slot
+# forever if left uncounted. 3 stalls -> the same owner escalation as a real round cap
+# hit, via its OWN marker so the two caps' "owner unblocked -> one more round" grace
+# windows never bleed into each other. Fixed, no per-PR overrides (nothing has needed
+# one) -- unlike _REVIEW_ROUND_CAP_BY_PR, which stays untouched by this cap.
+#
+# What counts as a stall is decided by an EXPLICIT per-run signal, never by the card's
+# current state or by a generic outcome shared by several causes (review PR#15 round 2):
+#   1. ``outcome = 'rate_limited'``: the dispatcher's dead-worker sweep wrote it because
+#      the worker exited with KANBAN_RATE_LIMIT_EXIT_CODE (the real 429 / quota wall,
+#      ``_classify_dead_worker``). Always a stall, whatever the run length or card state.
+#   2. ``outcome = 'scheduled'`` AND the run summary (the ``kanban_schedule`` reason)
+#      carries ``_QUOTA_STALL_RUN_MARKER``: a reviewer that parks itself for a quota
+#      wall says so. A plain ``scheduled`` run (waiting for CI, an engine down, a human
+#      or dashboard schedule) is NOT a stall.
+# Deliberately NOT counted: ``blocked`` runs. The gate's own owner escalation
+# (``_block_review_for_owner``) synthesizes one, and block_kind survives unblock.
 _QUOTA_STALL_CAP = 3
 _QUOTA_STALL_CAP_MARKER = "quota stall cap"
-_ESCALATION_OPTIONS = (
-    "merge as-is with the residual findings",
-    "waive this gate for this PR and proceed",
-    "close/abandon the PR",
-)
+_QUOTA_STALL_RUN_MARKER = "QUOTA_STALL="  # case-sensitive (matched with instr(), never LIKE)
 _PR_URL_FULL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 _REVIEW_PR_URL_RE = re.compile(r"github\.com/[^/\s]+/([^/\s]+)/pull/(\d+)", re.IGNORECASE)
 _REVIEW_PR_TITLE_RE = re.compile(
@@ -1903,28 +1910,27 @@ def _review_verdict_runs(conn: sqlite3.Connection, profile: str, keys: set[str])
 def _review_quota_stalls(conn: sqlite3.Connection, profile: str, keys: set[str]) -> list:
     """Quota-stall runs by ``profile`` on any card about the same PR, oldest first.
 
-    A stall is a spawn that never produced a verdict: either it ran the resume_at
-    scheduling path (``outcome = 'scheduled'``, card t_36404fba) or it ended
-    ``rate_limited``/``blocked`` AND the card is currently typed ``block_kind =
-    'needs_input'`` -- the pre-t_36404fba fallback for a quota wall it could not
-    schedule around. Either way the run must be SHORT (< ``_REVIEW_MIN_RUN_SECONDS``):
-    a long run that happens to end blocked is a real reviewed-and-blocked verdict,
-    already counted by :func:`_review_verdict_runs`, never double-counted here."""
+    A stall is a run that ended without a verdict because of a provider quota wall,
+    recognised by an explicit per-run signal (see ``_QUOTA_STALL_CAP``): the
+    dispatcher's ``rate_limited`` outcome, or a ``scheduled`` outcome whose summary
+    carries ``_QUOTA_STALL_RUN_MARKER``. Run length and the card's current
+    ``block_kind`` play no part, so the gate's own escalation block (outcome
+    ``blocked``, synthesized when it parks the card) can never count itself."""
     nums = sorted({k.rsplit("#", 1)[1] for k in keys})
     if not nums:
         return []
     like = " OR ".join(["t.title LIKE ? OR t.body LIKE ? OR t.title LIKE ? OR t.body LIKE ?"] * len(nums))
     since = int(time.time()) - _REVIEW_LOOKBACK_SECONDS if _REVIEW_LOOKBACK_SECONDS else 0
-    params: list = [profile, _REVIEW_MIN_RUN_SECONDS, since]
+    params: list = [profile, _QUOTA_STALL_RUN_MARKER, since]
     for n in nums:
         params += [f"%#{n}%", f"%/pull/{n}%", f"%/pull/{n}%", f"%#{n}%"]
     rows = conn.execute(
         "SELECT r.task_id, r.started_at, r.ended_at, t.title, t.body "
         "FROM task_runs r JOIN tasks t ON t.id = r.task_id "
         "WHERE r.profile = ? AND r.ended_at IS NOT NULL "
-        "AND (r.outcome = 'scheduled' "
-        "     OR (r.outcome IN ('rate_limited', 'blocked') AND t.block_kind = 'needs_input')) "
-        "AND (r.ended_at - r.started_at) < ? AND r.started_at >= ? "
+        "AND (r.outcome = 'rate_limited' "
+        "     OR (r.outcome = 'scheduled' AND instr(COALESCE(r.summary, ''), ?) > 0)) "
+        "AND r.started_at >= ? "
         f"AND ({like}) ORDER BY r.ended_at",
         params,
     ).fetchall()
@@ -1970,37 +1976,44 @@ def _owner_escalation_summary(
     conn: sqlite3.Connection, assignee: str, pr: str,
     cap_kind: str, cap: int, count: int, verdict_runs: list,
 ) -> str:
-    """One paragraph for the owner: open findings, head SHA, CI status (best-effort),
-    and the three named options (merge / waive gate / close). Never raises -- a PR/CI
-    lookup failure degrades fields to 'unknown', it never blocks the escalation itself."""
-    findings = _open_findings_from_runs(verdict_runs)
+    """One paragraph for the owner: open findings, head SHA, CI status (best-effort)
+    and the one lever that exists (unblock = one more round/attempt). Never raises:
+    every lookup is guarded and degrades its field to 'unknown', so a PR/CI/findings
+    failure can never stop the escalation (the outer gate fails OPEN, which would
+    spawn a paid review past the cap)."""
+    findings_txt = "unknown"
+    try:
+        findings = _open_findings_from_runs(verdict_runs)
 
-    def _fmt(f):
-        if isinstance(f, dict):
-            return f"[{f.get('severity', '?')}] {f.get('file', '?')}:{f.get('line', '?')}"
-        return str(f)
+        def _fmt(f):
+            if isinstance(f, dict):
+                return f"[{f.get('severity', '?')}] {f.get('file', '?')}:{f.get('line', '?')}"
+            return str(f)
 
-    findings_txt = "; ".join(_fmt(f) for f in findings) if findings else "none recorded"
+        findings_txt = "; ".join(_fmt(f) for f in findings) if findings else "none recorded"
+    except Exception as exc:  # health: allow BLE001 -- advisory field, logged and degraded to 'unknown', never blocking the escalation
+        _kb._log.warning("owner escalation findings lookup failed for %s: %s", pr, exc)
     head_sha = "unknown"
     ci_txt = "unknown"
-    pr_url = _pr_url_for_key(conn, pr)
-    if pr_url:
-        try:
+    try:
+        pr_url = _pr_url_for_key(conn, pr)
+        if pr_url:
             from hermes_cli import kanban_pr_acceptance as _kb_pr_acceptance
             receipt = _kb_pr_acceptance.collect_acceptance(pr_url, pr_url, assignee=assignee)
             head_sha = receipt.get("head_sha") or "unknown"
             ci_txt = receipt.get("classification") or "unknown"
-        except Exception as exc:  # health: allow BLE001 -- CI lookup is advisory, logged and degraded to 'unknown', never blocking the escalation
-            _kb._log.warning("owner escalation CI lookup failed for %s: %s", pr, exc)
+    except Exception as exc:  # health: allow BLE001 -- PR/CI lookup is advisory, logged and degraded to 'unknown', never blocking the escalation
+        _kb._log.warning("owner escalation CI lookup failed for %s: %s", pr, exc)
     if cap_kind == "real_rounds":
-        marker, reached = _REVIEW_CAP_MARKER, f"{cap} real review rounds"
+        head = f"{_REVIEW_CAP_MARKER.capitalize()}: {assignee} already gave {count} verdicts on {pr} (cap {cap})."
+        lever = "Unblock this card to allow ONE more round, or decide merge/close with the residual findings."
     else:
-        marker, reached = _QUOTA_STALL_CAP_MARKER, f"{cap} quota stalls (429s/stalls with no verdict)"
-    return (
-        f"{marker.capitalize()}: {assignee} hit {count} {cap_kind} on {pr} (cap {cap}; reached {reached}). "
-        f"Open findings: {findings_txt}. Head SHA: {head_sha}. CI: {ci_txt}. "
-        f"Options: (1) {_ESCALATION_OPTIONS[0]}, (2) {_ESCALATION_OPTIONS[1]}, (3) {_ESCALATION_OPTIONS[2]}."
-    )
+        head = (
+            f"{_QUOTA_STALL_CAP_MARKER.capitalize()}: {assignee} hit {count} quota stalls on {pr} "
+            f"(cap {cap}; runs that ended rate_limited or parked for quota with no verdict)."
+        )
+        lever = "Unblock this card to allow ONE more attempt once quota is back, or decide merge/close."
+    return f"{head} Open findings: {findings_txt}. Head SHA: {head_sha}. CI: {ci_txt}. {lever}"
 
 
 def _latest_verdict_run(runs: list):
