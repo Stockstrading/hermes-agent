@@ -1,3 +1,8 @@
+# health: allow FILE_LINES -- card t_9192da49: recompute_scheduled wiring (DispatchResult.scheduled_promoted)
+# and head_sha re-review dedup (_review_respawn_is_redundant, ~45 lines); already over target on main, a
+# facade/sibling split is out of scope for this small fix (the file's helpers, e.g. _pid_alive/
+# reap_worker_zombies, are imported across gateway/, tools/ and 30+ test modules, so a safe split needs its
+# own PR to update every caller, not this narrow one).
 """Dispatcher: crash/stale/orphan detection, failure accounting and the respawn circuit breaker, memory-aware concurrency caps, the one-shot ``dispatch_once`` pass, worker spawning (``_default_spawn``), worker-log rotation and the long-lived ``run_daemon`` loop.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
@@ -14,6 +19,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from dataclasses import field
@@ -102,6 +108,11 @@ class DispatchResult:
 
     reclaimed: int = 0
     promoted: int = 0
+    scheduled_promoted: int = 0
+    """``scheduled`` cards whose ``resume_at`` wake timer had arrived, promoted
+    back to the lane they left (``review`` or ``ready``) this tick by
+    :func:`hermes_cli.kanban_db.recompute_scheduled`
+    — the sibling of ``promoted`` for the ``kanban_schedule`` timer path."""
     reconciled_orphans: list[str] = field(default_factory=list)
     """``running`` cards requeued by :func:`reconcile_orphaned_running` (broken
     claim bookkeeping, dead/gone worker)."""
@@ -923,13 +934,6 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
-
-
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
 # run, so a protocol violation gets a bounded retry before the breaker trips.
 # The budget is a violation-only STREAK (``_protocol_violation_streak``),
@@ -1554,6 +1558,131 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _full_sha(value: Any) -> Optional[str]:
+    """A caller-supplied metadata value, accepted ONLY as a full 40-hex-char SHA
+    (never a short/abbreviated prefix, never whitespace-padded garbage)."""
+    if isinstance(value, str) and _FULL_SHA_RE.fullmatch(value.strip()):
+        return value.strip()
+    return None
+
+
+# Resolved PR heads, keyed by (task_id, PR URL) -> (expires_at monotonic, sha|None).
+# A deduped review card never leaves ``review``, so without this every tick runs a
+# synchronous ``gh api graphql`` (up to 30 s) per stuck card, twice (the capacity
+# check and the dispatch itself), inside the tick lock. A hung GitHub would stall
+# every spawn. A failure (``None``) is cached too, but briefly, so a hung API is
+# not re-probed on every tick either. Worst case the dedup acts on a head up to
+# ``_PR_HEAD_TTL`` seconds old; it only ever suppresses a review the verdict
+# already covers, and fails open to a fresh review once the entry expires.
+_PR_HEAD_TTL = 90.0
+_PR_HEAD_FAIL_TTL = 30.0
+_PR_HEAD_CACHE_MAX = 256
+_PR_HEAD_CACHE: dict[tuple[str, str], tuple[float, Optional[str]]] = {}
+_PR_HEAD_CACHE_LOCK = threading.Lock()
+
+
+def _current_pr_head_sha(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The PR's REAL current head, resolved from GitHub itself — never from
+    caller-supplied run metadata. ``None`` when the task has no published PR
+    contract or the resolution fails (private repo, API error, malformed
+    URL): callers must treat ``None`` as unknown, never as a match.
+
+    The answer is cached per (task, PR URL) for ``_PR_HEAD_TTL`` seconds
+    (``_PR_HEAD_FAIL_TTL`` when unresolved) so a deduped card does not cost a
+    GitHub round trip on every dispatcher tick.
+    """
+    from hermes_cli.kanban_pr_acceptance import _PR, resolve_pr_head_sha
+
+    row = conn.execute(
+        "SELECT completion_contract, assignee FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    contract = _kb._row_get(row, "completion_contract")
+    if not isinstance(contract, str) or not _PR.fullmatch(contract):
+        return None
+    key = (task_id, contract)
+    now = time.monotonic()
+    with _PR_HEAD_CACHE_LOCK:
+        hit = _PR_HEAD_CACHE.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    sha = resolve_pr_head_sha(contract, assignee=_kb._row_get(row, "assignee"))
+    expires = time.monotonic() + (_PR_HEAD_TTL if sha is not None else _PR_HEAD_FAIL_TTL)
+    with _PR_HEAD_CACHE_LOCK:
+        if len(_PR_HEAD_CACHE) >= _PR_HEAD_CACHE_MAX:
+            stale = [k for k, (exp, _) in _PR_HEAD_CACHE.items() if exp <= now]
+            for k in stale or list(_PR_HEAD_CACHE)[: _PR_HEAD_CACHE_MAX // 2]:
+                _PR_HEAD_CACHE.pop(k, None)
+        _PR_HEAD_CACHE[key] = (expires, sha)
+    return sha
+
+
+def _review_respawn_is_redundant(conn: sqlite3.Connection, task_id: str) -> bool:
+    """``True`` when the handoff that put ``task_id`` into the review lane
+    names the exact ``head_sha`` the last ``changes_requested`` verdict
+    already reviewed, with no ``findings`` reported on the fresh handoff,
+    AND that shared SHA is independently confirmed as the PR's actual
+    current head on GitHub right now.
+
+    ``head_sha``/``findings`` are caller-supplied ``metadata`` keys (see
+    ``kanban_request_review``/``kanban_request_changes`` schemas) and are
+    NEVER trusted on their own: a stale or copy-pasted ``head_sha`` on either
+    side (or a selected prior ``changes_requested`` run that predates an
+    intervening approve+re-request-changes cycle) would otherwise permanently
+    suppress a genuinely-needed re-review. Both metadata values must be a
+    full 40-char SHA, and must equal the PR's GitHub-resolved current head —
+    anything short of that (malformed, absent, mismatched, or the real head
+    unresolvable) fails OPEN to a fresh review, never closed to dedup.
+
+    Scope and how to force a re-review. The key is the head SHA only: the
+    dedup knows nothing about CI results, labels or the PR body. An
+    implementer who fixes a ``changes_requested`` verdict WITHOUT a new commit
+    (edits the PR body, re-adds a label, waits for CI) and re-requests review
+    with the same ``head_sha`` and no ``findings`` is suppressed, and the only
+    trace is a ``respawn_guarded`` event. To force a review: report
+    ``findings`` on the handoff, omit ``head_sha``, or name a different one.
+    It only works for cards whose ``completion_contract`` is a PR URL: a
+    ``local-only`` or ``OWNER/REPO`` contract has no PR to resolve, so the
+    head is unknown and the guard never fires.
+    """
+    requested = conn.execute(
+        "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'review_requested' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    run_id = _kb._row_get(requested, "run_id")
+    if run_id is None:
+        return False
+    current_run = conn.execute(
+        "SELECT metadata FROM task_runs WHERE id = ?", (int(run_id),),
+    ).fetchone()
+    current_meta = _kb._json_dict(_kb._row_get(current_run, "metadata"))
+    current_sha = _full_sha(current_meta.get("head_sha"))
+    if current_sha is None:
+        return False
+
+    prior_run = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND outcome = 'changes_requested' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    prior_meta = _kb._json_dict(_kb._row_get(prior_run, "metadata"))
+    prior_sha = _full_sha(prior_meta.get("head_sha"))
+    if prior_sha is None or prior_sha != current_sha:
+        return False
+    if current_meta.get("findings"):
+        return False
+
+    # Provenance: the two caller-supplied values agreeing proves nothing by
+    # themselves (both can be stale copies of the same old SHA). Only a match
+    # against the PR's real, independently-resolved current head on GitHub
+    # establishes that nothing has actually changed since that verdict.
+    true_head = _current_pr_head_sha(conn, task_id)
+    return true_head is not None and true_head == current_sha
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -1566,7 +1695,8 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
+    (quota/auth pattern; skipped when the latest run is in
+    ``_SUPERSEDING_RUN_OUTCOMES``, #119070 follow-up), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
@@ -1620,12 +1750,21 @@ def check_respawn_guard(
     # benign commands such as ``claude auth status`` (#117097).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+    # Latest run already superseded the stamp (review verdict/block/completion): history, not a blocker.
+    superseded = latest_outcome in _SUPERSEDING_RUN_OUTCOMES
+    if err and not superseded and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
     # are the canonical *inputs* to a review handoff, not duplicate-work signals.
+    # Exception: ``head_sha`` dedup (kanban_request_changes schema) — the
+    # implementer re-requested review naming the EXACT head SHA the last
+    # ``changes_requested`` verdict already reviewed, with no new findings on
+    # the fresh handoff. Nothing changed since that verdict; spawning another
+    # reviewer would just repeat it.
     if lane == "review":
+        if _review_respawn_is_redundant(conn, task_id):
+            return "head_sha_unchanged"
         return None
 
     # 3. Completed run within guard window. Exception: an explicit re-queue
@@ -2108,9 +2247,18 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # Once per streak: a guard that holds for hours (``head_sha_unchanged`` never
+        # leaves the review lane) would otherwise append one row per tick, ~1440 per
+        # card per day. A repeat is written only when something else happened on the
+        # card since, or the reason changed.
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if (last is None or last["kind"] != "respawn_guarded"
+                        or last["payload"] != _kb._json_or_null({"reason": guard_reason})):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2231,6 +2379,7 @@ def _run_reclaim_phase(
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    result.scheduled_promoted = _kb.recompute_scheduled(conn)
 
 
 def _tick_spawn_budget(
@@ -2963,3 +3112,4 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli.kanban_db_run_outcomes import _SUPERSEDING_RUN_OUTCOMES, _error_fingerprint

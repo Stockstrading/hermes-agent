@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -152,12 +153,14 @@ def test_nonzero_exit_after_the_commit_point_is_installed_with_a_followup(tmp_pa
         assert (result['ok'], result['exit_code']) == (False, 130), result
 
 
-_TIMED_CHECKOUT_HOLDER = """
-import msvcrt, os, sys, time
+_CHECKOUT_HOLDER = """
+import msvcrt, os, sys
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o644)
 os.lseek(fd, 1 << 20, os.SEEK_SET)
 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)   # hermes_cli/update_lock.py::_try_lock's byte
-time.sleep(float(sys.argv[2]))
+print('held', flush=True)
+sys.stdin.read()
+os.close(fd)
 """
 
 
@@ -165,20 +168,58 @@ time.sleep(float(sys.argv[2]))
 def test_result_finished_at_is_stamped_after_the_r6_release_wait(tmp_path: Path) -> None:
     # The relaunched Desktop drops a non-manual result whose finished_at is 30 minutes old; the
     # R6 wait lasts up to 2 h. The result must carry the time the hand-off actually finished.
-    holders = []
+    from tests.waiting import wait_until
 
-    def hold_checkout(_home: Path, install: Path) -> None:
-        holders.append((subprocess.Popen([sys.executable, '-c', _TIMED_CHECKOUT_HOLDER,
-                                          str(install / '.hermes-update.lock'), '25']), time.time() + 25))
+    holders, watchers, released_at, errors = [], [], [], []
+    stop = threading.Event()
+
+    def release_after_r6(home, holder):
+        log = home / 'logs/desktop-update-handoff.log'
+        try:
+            wait_until(lambda: stop.is_set() or (log.exists() and 'keeping the update marker' in
+                       log.read_text(encoding='utf-8-sig')), timeout=120, what='R6 release wait')
+            if not stop.is_set():
+                released_at.append(time.time())
+                holder.stdin.close()
+        except (AssertionError, OSError) as exc:
+            errors.append(str(exc))
+
+    def hold_checkout(home: Path, install: Path) -> None:
+        holder = subprocess.Popen([sys.executable, '-c', _CHECKOUT_HOLDER,
+                                   str(install / '.hermes-update.lock')],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        holders.append(holder)
+        ready = threading.Event()
+        lines = []
+
+        def read_ready():
+            lines.append(holder.stdout.readline().strip())
+            ready.set()
+
+        reader = threading.Thread(target=read_ready)
+        watchers.append(reader)
+        reader.start()
+        assert ready.wait(30) and lines == ['held'], 'checkout holder did not acquire its lock'
+        watcher = threading.Thread(target=release_after_r6, args=(home, holder))
+        watchers.append(watcher)
+        watcher.start()
+
     try:
         code, out, _, result, home = _handoff(tmp_path, '-NoGateway', prepare=hold_checkout)
     finally:
-        for proc, _ in holders:
-            proc.kill(); proc.wait()
+        stop.set()
+        for proc in holders:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        for watcher in watchers:
+            watcher.join(timeout=5)
+            assert not watcher.is_alive(), 'checkout watcher did not stop'
     assert code == 0, out
     log = (home / 'logs/desktop-update-handoff.log').read_text(encoding='utf-8-sig')
     assert 'keeping the update marker' in log, log
-    assert result['ok'] is True and result['finished_at'] >= int(holders[0][1]) - 1, result
+    assert not errors and len(released_at) == 1, (errors, log)
+    assert result['ok'] is True and result['finished_at'] >= int(released_at[0]) - 1, result
 
 
 @pytest.mark.platforms('windows')
