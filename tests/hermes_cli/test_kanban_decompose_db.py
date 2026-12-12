@@ -11,6 +11,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_graph import decompose_triage_task
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_decompose as decomp
 
 
 @pytest.fixture
@@ -90,5 +91,28 @@ def test_decompose_records_audit_comment_and_event(kanban_home):
     assert any(ev.kind == "decomposed" for ev in events)
 
 
+def test_system_prompt_has_small_pr_split_rule():
+    """The decomposer prompt keeps the small-PR split rule, its seam order,
+    and the limits that stop it from over-splitting: code-change tasks only,
+    never above the 2-6 task cap, never over the single-unit case."""
+    prompt = " ".join(decomp._SYSTEM_PROMPT.split())
 
+    assert "400 changed app-code lines" in prompt
+    assert "for code-change tasks only" in prompt
 
+    # Preference order: refactor -> schema -> flag-off behaviour -> wiring -> cleanup.
+    order_markers = [
+        "(1) pure refactor/move",
+        "(2) schema or contract change",
+        "(3) behaviour gated behind a flag",
+        "(4) the wiring/flag-flip that turns it on",
+        "(5) cleanup.",
+    ]
+    positions = [prompt.index(marker) for marker in order_markers]
+    assert positions == sorted(positions)
+
+    assert "Tests travel with the code they test" in prompt
+    assert "independently mergeable" in prompt
+    assert "never overrides the 2-6 task rule" in prompt
+    assert "single-unit case" in prompt
+    assert "When in doubt, split" not in prompt
