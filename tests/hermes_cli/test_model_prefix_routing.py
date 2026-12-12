@@ -32,7 +32,7 @@ class TestVendorPrefixRouting:
 
         ``google/gemini-2.5-flash`` is aggregator-native: the web config
         field expects it to switch to OpenRouter, not to the Gemini provider
-        (``TestDenormalizeProviderSwitch`` in test_web_server.py). With no
+        (``TestDenormalizeProviderSwitch`` in test_web_server_provider_switch.py). With no
         user-configured provider for the vendor, prefix routing must stay
         out of the way even when the models.dev catalog is unavailable.
         """
