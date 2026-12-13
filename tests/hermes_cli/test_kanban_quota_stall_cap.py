@@ -26,7 +26,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_review_gate as krg
 from hermes_cli import kanban_pr_acceptance as kpa
 from hermes_cli import kanban_specify
 
@@ -111,7 +111,7 @@ def _last_blocked_payload(conn, task_id):
 
 
 def _stalls(conn, pr_key):
-    return kbd._review_quota_stalls(conn, "reviewer", {pr_key})
+    return krg._review_quota_stalls(conn, "reviewer", {pr_key})
 
 
 def test_third_real_429_escalates_with_findings_head_sha_ci_and_unblock_lever(conn, monkeypatch):
@@ -143,7 +143,7 @@ def test_third_real_429_escalates_with_findings_head_sha_ci_and_unblock_lever(co
 
     monkeypatch.setattr(kpa, "collect_acceptance", fake_collect)
 
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
 
     assert seen["args"] == (PR_URL, PR_URL, "reviewer")
     task = kb.get_task(conn, task_id)
@@ -165,14 +165,14 @@ def test_marked_quota_schedule_counts_plain_ci_wait_schedule_does_not(conn):
     for _ in range(3):
         _ci_wait_schedule(conn, ci_task)
     assert _stalls(conn, "strategy-lab#99") == []
-    assert kbd._review_cost_gate(conn, ci_task, "reviewer", dry_run=False) is None
+    assert krg._review_cost_gate(conn, ci_task, "reviewer", dry_run=False) is None
     assert kb.get_task(conn, ci_task).status != "blocked"
 
     q_task = kb.create_task(conn, title="review strategy-lab#98", assignee="reviewer")
     for _ in range(3):
         _quota_schedule(conn, q_task)
     assert len(_stalls(conn, "strategy-lab#98")) == 3
-    assert kbd._review_cost_gate(conn, q_task, "reviewer", dry_run=False) == "review_round_cap"
+    assert krg._review_cost_gate(conn, q_task, "reviewer", dry_run=False) == "review_round_cap"
     assert "quota stall cap" in _last_blocked_payload(conn, q_task).lower()
 
 
@@ -185,7 +185,7 @@ def test_gate_escalation_block_is_not_counted_as_a_quota_stall(conn, monkeypatch
     monkeypatch.setattr(kpa, "collect_acceptance", lambda *a, **k: {"classification": "success", "head_sha": "x"})
     pr_key = "strategy-lab#97"
     first = kb.create_task(conn, title=f"review {pr_key} (1)", assignee="reviewer")
-    for _ in range(kbd._REVIEW_ROUND_CAP):
+    for _ in range(krg._REVIEW_ROUND_CAP):
         _insert_real_round(conn, first, "reviewer")
     assert _stalls(conn, pr_key) == []
 
@@ -193,7 +193,7 @@ def test_gate_escalation_block_is_not_counted_as_a_quota_stall(conn, monkeypatch
     for n in (2, 3):
         cards.append(kb.create_task(conn, title=f"review {pr_key} ({n})", assignee="reviewer"))
     for task_id in cards:  # every card about the PR is escalated by the real gate
-        assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
+        assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
         assert "review round cap" in _last_blocked_payload(conn, task_id).lower()
         assert kb.get_task(conn, task_id).block_kind == "needs_input"
         assert _stalls(conn, pr_key) == []
@@ -205,9 +205,9 @@ def test_gate_escalation_block_is_not_counted_as_a_quota_stall(conn, monkeypatch
     ).fetchone()["n"]
     assert blocked_runs == 3, "the gate must have synthesized one blocked run per escalation (the trigger)"
 
-    monkeypatch.setitem(kbd._REVIEW_ROUND_CAP_BY_PR, pr_key, 99)  # owner raises the per-PR cap
+    monkeypatch.setitem(krg._REVIEW_ROUND_CAP_BY_PR, pr_key, 99)  # owner raises the per-PR cap
     fresh = kb.create_task(conn, title=f"review {pr_key} (4)", assignee="reviewer")
-    assert kbd._review_cost_gate(conn, fresh, "reviewer", dry_run=False) is None
+    assert krg._review_cost_gate(conn, fresh, "reviewer", dry_run=False) is None
     assert kb.get_task(conn, fresh).status != "blocked"
 
 
@@ -221,7 +221,7 @@ def test_mixed_one_real_429_one_quota_schedule_two_real_does_not_prematurely_esc
     _quota_schedule(conn, task_id)
 
     assert len(_stalls(conn, "strategy-lab#100")) == 2
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) is None
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) is None
     assert kb.get_task(conn, task_id).status != "blocked"
 
 
@@ -232,7 +232,7 @@ def test_escalated_card_excluded_from_next_auto_decompose_tick(conn):
     for _ in range(3):
         _real_429(conn, task_id)
 
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
     assert kb.get_task(conn, task_id).block_kind == "needs_input"
 
     assert task_id not in kanban_specify.list_triage_ids()
@@ -246,7 +246,7 @@ def test_owner_unblock_grants_one_more_quota_attempt_then_reescalates(conn):
     task_id = kb.create_task(conn, title="review strategy-lab#103", assignee="reviewer")
     for _ in range(3):
         _real_429(conn, task_id)
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
     assert "quota stall cap" in _last_blocked_payload(conn, task_id).lower()
 
     with kb.write_txn(conn):  # age everything so "after the unblock" is unambiguous
@@ -255,9 +255,9 @@ def test_owner_unblock_grants_one_more_quota_attempt_then_reescalates(conn):
         conn.execute("UPDATE task_events SET created_at = created_at - 100 WHERE task_id = ?", (task_id,))
     assert kb.unblock_task(conn, task_id)
 
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) is None  # one more attempt
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) is None  # one more attempt
     _real_429(conn, task_id)  # ...which stalls again
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
     assert "quota stall cap" in _last_blocked_payload(conn, task_id).lower()
 
 
@@ -266,12 +266,12 @@ def test_real_round_cap_still_honours_owner_per_pr_override(conn):
     still raise the effective real-round cap after this change (the cap must not
     be silently overridden by the new quota-stall branch)."""
     pr_key = "strategy-lab#27"  # has an owner override of 8 in _REVIEW_ROUND_CAP_BY_PR
-    assert kbd._REVIEW_ROUND_CAP_BY_PR.get(pr_key) == 8
+    assert krg._REVIEW_ROUND_CAP_BY_PR.get(pr_key) == 8
     task_id = kb.create_task(conn, title=f"review {pr_key}", assignee="reviewer")
     for _ in range(5):  # below the override cap of 8, above the default cap of 4
         _insert_real_round(conn, task_id, "reviewer")
 
-    reason = kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False)
+    reason = krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False)
 
     assert reason is None
     assert kb.get_task(conn, task_id).status != "blocked"
@@ -296,9 +296,9 @@ def test_escalation_summary_lists_prior_verdict_findings_past_a_newer_block(conn
                 "VALUES (?, 'reviewer', 'done', ?, ?, ?, ?)",
                 (task_id, outcome, start, start + 300, kb._json_or_null(meta) if meta else None),
             )
-    runs = kbd._review_verdict_runs(conn, "reviewer", {"strategy-lab#102"})
+    runs = krg._paid_review_runs(conn, "reviewer", {"strategy-lab#102"})
     assert [r["outcome"] for r in runs] == ["changes_requested", "blocked"]
-    open_ids = [f["id"] for f in kbd._open_findings_from_runs(runs)]
+    open_ids = [f["id"] for f in krg._open_findings_from_runs(runs)]
     assert open_ids == ["F1"]
 
 
@@ -310,12 +310,12 @@ def test_escalation_still_blocks_when_a_summary_lookup_raises(conn, monkeypatch,
     def boom(*a, **k):
         raise RuntimeError("db is locked")
 
-    monkeypatch.setattr(kbd, broken, boom)
+    monkeypatch.setattr(krg, broken, boom)
     task_id = kb.create_task(conn, title="review strategy-lab#104", assignee="reviewer")
     for _ in range(3):
         _real_429(conn, task_id)
 
-    assert kbd._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
+    assert krg._review_cost_gate(conn, task_id, "reviewer", dry_run=False) == "review_round_cap"
     task = kb.get_task(conn, task_id)
     assert task.status == "blocked" and task.block_kind == "needs_input"
     payload = _last_blocked_payload(conn, task_id)
