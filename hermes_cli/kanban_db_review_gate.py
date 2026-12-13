@@ -89,7 +89,7 @@ def comment_names_new_pr(known: set[str], body: str) -> bool:
     card already names is the same PR: a title saying "review PR #50" cannot
     spell the repo out.
     """
-    if not _kbd._RESPAWN_GUARD_PR_URL_RE.search(body):
+    if not _kbd.RESPAWN_GUARD_PR_URL_RE.search(body):
         return False
     return any(f"#{r.rsplit('#', 1)[-1]}" not in known for r in _pr_url_refs(body) - known)
 
@@ -113,10 +113,10 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
 def active_pr_guard(conn: sqlite3.Connection, task_id: str, title: Optional[str],
                     body: Optional[str], now: int) -> Optional[str]:
     """Respawn-guard step 4: ``"active_pr"`` when a comment in the last
-    ``_RESPAWN_GUARD_PR_WINDOW`` links a PR the card does not already name
+    ``RESPAWN_GUARD_PR_WINDOW`` links a PR the card does not already name
     (:func:`comment_names_new_pr`) and no handoff event followed it, else None."""
     known = card_pr_refs(title, body)
-    pr_times = [t for t, c in _kbd._rows_since(conn, "task_comments", task_id, now - _kbd._RESPAWN_GUARD_PR_WINDOW,
+    pr_times = [t for t, c in _kbd._rows_since(conn, "task_comments", task_id, now - _kbd.RESPAWN_GUARD_PR_WINDOW,
                                                cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if comment_names_new_pr(known, _kb._lossy_text(c["body"]) or "")]
     if not pr_times:
@@ -660,7 +660,7 @@ def _task_pr_contract(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         (task_id,),
     ).fetchall()
     for row in rows:
-        match = _kbd._RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(row["body"]) or "")
+        match = _kbd.RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(row["body"]) or "")
         if match:
             return match.group(0)
     return None

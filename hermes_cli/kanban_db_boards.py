@@ -221,6 +221,7 @@ def board_stats(conn: sqlite3.Connection) -> dict:
         "by_assignee": by_assignee,
         "oldest_ready_age_seconds": oldest_ready_age,
         "now": now,
+        "guard_events_24h": _kb.guard_event_counts(conn, window_seconds=86400),
     }
 
 
