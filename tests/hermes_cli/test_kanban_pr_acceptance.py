@@ -230,3 +230,106 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+
+# --- resolve_pr_head_sha: the ground truth the head_sha dedup trusts (PR #11 round 3) ---
+
+PR_URL = "https://github.com/acme/repo/pull/7"
+GOOD_SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _stub_api(monkeypatch, result=None, raises=None, seen=None):
+    from hermes_cli import kanban_pr_acceptance as acc
+
+    monkeypatch.setattr(acc, "_assignee_profile_home", lambda assignee: None)
+
+    def _api(endpoint, *, query=None, paginate=False, profile_home=None):
+        if seen is not None:
+            seen.append((endpoint, query))
+        if raises is not None:
+            raise raises
+        return result
+
+    monkeypatch.setattr(acc, "_api", _api)
+    return acc
+
+
+def _graphql(sha):
+    return {"data": {"repository": {"pullRequest": {"headRefOid": sha}}}}
+
+
+def test_resolve_pr_head_sha_returns_the_full_sha_and_asks_for_that_pr(monkeypatch):
+    seen = []
+    acc = _stub_api(monkeypatch, _graphql(GOOD_SHA), seen=seen)
+    assert acc.resolve_pr_head_sha(PR_URL, assignee="dev") == GOOD_SHA
+    endpoint, query = seen[0]
+    assert endpoint == "graphql"
+    assert 'owner:"acme"' in query and 'name:"repo"' in query
+    assert "pullRequest(number:7)" in query and "headRefOid" in query
+
+
+@pytest.mark.parametrize("bad", [
+    GOOD_SHA[:7],                 # abbreviated
+    GOOD_SHA[:-1],                # 39 chars
+    GOOD_SHA + "0",               # 41 chars
+    GOOD_SHA.upper(),             # GitHub returns lower case; anything else is not trusted
+    "g" * 40,                     # not hex
+    f" {GOOD_SHA}",              # padded
+    "",
+    None,
+    1234,
+])
+def test_resolve_pr_head_sha_rejects_anything_but_a_40_hex_sha(monkeypatch, bad):
+    acc = _stub_api(monkeypatch, _graphql(bad))
+    assert acc.resolve_pr_head_sha(PR_URL) is None
+
+
+def test_resolve_pr_head_sha_unreadable_repository_is_none(monkeypatch):
+    acc = _stub_api(monkeypatch, {"data": {"repository": None}})
+    assert acc.resolve_pr_head_sha(PR_URL) is None
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"data": None}, {"data": {}}, {"data": {"repository": {"pullRequest": None}}},
+    {"data": {"repository": {"pullRequest": {}}}}, [],
+])
+def test_resolve_pr_head_sha_malformed_graphql_is_none(monkeypatch, payload):
+    acc = _stub_api(monkeypatch, payload)
+    assert acc.resolve_pr_head_sha(PR_URL) is None
+
+
+def test_resolve_pr_head_sha_maps_errors_to_none_never_raises(monkeypatch):
+    import subprocess
+
+    from hermes_cli import kanban_pr_acceptance as acc
+
+    for exc in (acc._GateAuthError("HTTP 403 on graphql"),
+                subprocess.CalledProcessError(1, ["gh"]),
+                subprocess.TimeoutExpired(["gh"], 30),
+                OSError("gh not installed"),
+                ValueError("bad json")):
+        _stub_api(monkeypatch, raises=exc)
+        assert acc.resolve_pr_head_sha(PR_URL) is None, exc
+
+
+@pytest.mark.parametrize("url", [
+    None, "", "acme/repo", "https://github.com/acme/repo",
+    "https://github.com/acme/repo/pull/0", "https://github.com/acme/repo/pull/7/files",
+    "http://github.com/acme/repo/pull/7", "https://example.com/acme/repo/pull/7",
+])
+def test_resolve_pr_head_sha_bad_url_never_calls_github(monkeypatch, url):
+    seen = []
+    acc = _stub_api(monkeypatch, _graphql(GOOD_SHA), seen=seen)
+    assert acc.resolve_pr_head_sha(url) is None
+    assert seen == []
+
+
+def test_resolve_pr_head_sha_unresolvable_assignee_profile_is_none(monkeypatch):
+    from hermes_cli import kanban_pr_acceptance as acc
+
+    def _boom(assignee):
+        raise acc._GateAuthError("assignee profile 'ghost' cannot be resolved")
+
+    monkeypatch.setattr(acc, "_assignee_profile_home", _boom)
+    monkeypatch.setattr(acc, "_api", lambda *a, **k: pytest.fail("gh must not run"))
+    assert acc.resolve_pr_head_sha(PR_URL, assignee="ghost") is None

@@ -1913,7 +1913,10 @@ def _end_run(
     ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
     row: they are the only evidence left of the OS process once the task row
     is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
-    to end a worker that survived its own terminal transition."""
+    to end a worker that survived its own terminal transition.
+
+    Outcomes in ``_SUPERSEDING_RUN_OUTCOMES`` also clear the stale ``last_failure_error``.
+    """
     now = int(time.time())
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
@@ -1934,23 +1937,9 @@ def _end_run(
         (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id),
     )
     conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
+    if outcome in _SUPERSEDING_RUN_OUTCOMES:
+        conn.execute("UPDATE tasks SET last_failure_error = NULL WHERE id = ?", (task_id,))
     return run_id
-
-
-def _first_line(text: Optional[str], limit: int) -> str:
-    """First non-blank-stripped line of ``text`` capped at ``limit`` chars; "" when empty."""
-    lines = (text or "").strip().splitlines()
-    return lines[0][:limit] if lines else ""
-
-
-def _opt_int(value: Any) -> Optional[int]:
-    """``int(value)`` or ``None`` when ``value`` is ``None`` (NULL column passthrough)."""
-    return int(value) if value is not None else None
-
-
-def _json_or_null(obj: Any) -> Optional[str]:
-    """JSON text for a payload/metadata column; falsy -> NULL."""
-    return json.dumps(obj, ensure_ascii=False) if obj else None
 
 
 def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -3478,13 +3467,20 @@ def _nonblank_str(value: Any) -> Optional[str]:
 
 def request_changes(
     conn: sqlite3.Connection, task_id: str, *, reason: str, expected_run_id: Optional[int] = None,
+    metadata: Optional[dict] = None,
 ) -> tuple[bool, Optional[str]]:
     """Close an active reviewer run (claimed from ``review``) and hand the task
     back to the implementer from the latest ``review_requested`` event, parent
-    gating reapplied. Returns ``(ok, implementer | reason)``."""
+    gating reapplied. Returns ``(ok, implementer | reason)``.
+
+    ``metadata`` persists onto the closed run exactly like ``complete_task``'s
+    ``metadata`` — a reviewer's ``changes_requested`` verdict can carry a
+    ``head_sha`` key so a later dispatcher tick can tell whether this verdict
+    is still current for the PR before respawning a fresh reviewer run."""
     reason = str(redact_review_value(reason or "")).strip()
     if not reason:
         return False, "reason is required"
+    metadata = redact_review_value(metadata)
 
     with write_txn(conn):
         task_row = conn.execute(
@@ -3530,6 +3526,7 @@ def request_changes(
             return False, "task changed during review handoff"
         run_id = _end_run(
             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
+            metadata=metadata,
         )
         _append_event(
             conn,
@@ -4338,6 +4335,12 @@ from hermes_cli.kanban_db_connect import (
     _INITIALIZED_PATHS,
     init_db,
     write_txn,
+)
+from hermes_cli.kanban_db_run_outcomes import (
+    _SUPERSEDING_RUN_OUTCOMES,
+    _first_line,
+    _json_or_null,
+    _opt_int,
 )
 from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,
