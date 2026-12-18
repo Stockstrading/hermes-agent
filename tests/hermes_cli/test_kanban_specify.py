@@ -600,3 +600,16 @@ def test_sweep_guard_continues_after_one_task_raises_text(kanban_home, monkeypat
 
 
 
+
+
+def test_preserve_pr_refs_does_not_duplicate_ref_when_only_the_lead_word_changes():
+    """Gate-1 MINOR 1 (head 501283dd5e): ``Review PR #329`` rewritten to ``Reviewing PR #329 now``
+    already carries the reference; re-attaching the old lead-word form doubled it."""
+    new_title, _ = spec._preserve_pr_refs("Review PR #329: foo", "", "Reviewing PR #329 now", "b")
+    assert new_title == "Reviewing PR #329 now"
+    # a rewrite that really drops the number is still repaired
+    dropped, _ = spec._preserve_pr_refs("Review PR #329: foo", "", "Tighten the gate", "b")
+    assert "PR #329" in dropped
+    # a different number is not mistaken for the same reference
+    other, _ = spec._preserve_pr_refs("Review PR #45: foo", "", "Reviewing PR #450 now", "b")
+    assert "Review PR #45" in other

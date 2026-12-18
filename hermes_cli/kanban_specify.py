@@ -333,9 +333,15 @@ def _verbatim_pr_refs(text: Optional[str]) -> list[str]:
 
 def _contains_ref(text: Optional[str], ref: str) -> bool:
     """True when ``text`` still carries ``ref`` (comparison form, token-bounded on
-    both sides, so ``PR #45`` is not found inside ``PR #450``)."""
-    pattern = r"(?<![\w.-])" + re.escape(_norm_ref(ref)) + r"(?!\d)"
-    return re.search(pattern, _norm_ref(text or "")) is not None
+    both sides, so ``PR #45`` is not found inside ``PR #450``). A rewrite that only
+    changes the lead word (``Review PR #329`` -> ``Reviewing PR #329``) still carries the
+    reference: the ``PR #N`` tail alone counts, so it is not re-attached a second time."""
+    haystack = _norm_ref(text or "")
+    norm = _norm_ref(ref)
+    for needle in dict.fromkeys((norm, norm[norm.rfind("pr #"):])):
+        if re.search(r"(?<![\w.-])" + re.escape(needle) + r"(?!\d)", haystack):
+            return True
+    return False
 
 
 def _card_pr_keys(title: Optional[str], body: Optional[str]) -> set[str]:
