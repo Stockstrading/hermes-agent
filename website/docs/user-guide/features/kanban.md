@@ -430,7 +430,10 @@ unblocked task in the work pool, resolve *why it keeps re-blocking* (unfinished
 parent, missing input, unmet capability) before unblocking, or raise
 `kanban.block_recurrence_limit` in `config.yaml` if the loop is expected. A
 missing, unparsable or below-`1` value falls back to the default `2`, so a
-bad config value can never switch the breaker off.
+bad config value can never switch the breaker off. An escalated card that was
+dragged to `todo` or `blocked` is never promoted by the dispatcher and
+the human `hermes kanban unblock` escalation clear only acts on `triage`; the only way out for such a
+row is to archive it.
 :::
 
 ## Enabling tools for a chat profile
