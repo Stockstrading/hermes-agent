@@ -197,3 +197,41 @@ class TestConsolidationProposalSurfaces:
         ]
         actions = bg.summarize_background_review_actions(review_messages, [])
         assert any("staged for your approval" in a for a in actions)
+
+
+class TestWhitelistSurvivesToolSearchDeferral:
+    """skill_manage/memory deferred behind tool_search must stay callable by the review
+    fork: the whitelist is built from the pre-deferral catalog, while the #105921 scope
+    gate (skill-nudge never gets memory) still holds."""
+
+    @pytest.fixture
+    def defer_review_tools(self, monkeypatch):
+        import model_tools
+        from tools import tool_search as ts
+
+        cfg = ts.ToolSearchConfig.from_raw(
+            {"enabled": "on", "defer": ["skill_manage", "memory", "skills_list", "skill_view"]})
+        monkeypatch.setattr(ts, "load_config", lambda: cfg)
+        monkeypatch.setattr(ts, "load_config_readonly", lambda: cfg)
+        monkeypatch.setattr(model_tools, "_resolve_active_context_length", lambda: 200000)
+        monkeypatch.setattr(model_tools, "_tool_defs_cache", {}, raising=False)
+        return model_tools
+
+    @staticmethod
+    def _advertised(model_tools, toolsets):
+        return {t["function"]["name"]
+                for t in model_tools.get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True)}
+
+    def test_precondition_deferral_hides_the_tools_from_assembled_defs(self, defer_review_tools):
+        names = self._advertised(defer_review_tools, ["memory", "skills"])
+        assert "tool_call" in names
+        assert "skill_manage" not in names and "memory" not in names
+
+    def test_memory_review_whitelist_keeps_deferred_skill_manage_and_memory(self, defer_review_tools):
+        whitelist, _extra = bg._review_tool_whitelist(_review_agent(), None, review_memory=True)
+        assert {"skill_manage", "memory"} <= whitelist
+
+    def test_skill_nudge_review_keeps_skill_manage_but_never_memory(self, defer_review_tools):
+        whitelist, _extra = bg._review_tool_whitelist(_review_agent(), None, review_memory=False)
+        assert "skill_manage" in whitelist
+        assert "memory" not in whitelist

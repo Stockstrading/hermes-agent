@@ -256,11 +256,7 @@ KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
             "type": "object",
             "description": (
                 "Optional structured handoff facts for the reviewer, such "
-                "as changed_files, tests_run, commit, or decisions. Passing "
-                "the same full ``head_sha`` as the last changes_requested "
-                "verdict, with no ``findings``, while it is still the PR's "
-                "head, is deduped: no new review is spawned (see "
-                "kanban_request_changes ``metadata``)."
+                "as changed_files, tests_run, commit, or decisions."
             ),
             "additionalProperties": True,
         },
@@ -304,20 +300,10 @@ KANBAN_REQUEST_CHANGES_SCHEMA = _schema(
         "metadata": {
             "type": "object",
             "description": (
-                "Optional structured facts about this verdict. Include a "
-                "``head_sha`` key (the 40-char PR head commit SHA you "
-                "reviewed) so the dispatcher can skip a redundant "
-                "re-review on a later tick when the head SHA hasn't moved "
-                "and no new findings exist. Dedup rule: the implementer "
-                "re-requesting review with the SAME full ``head_sha`` and "
-                "no ``findings``, while that SHA is still the PR's real head "
-                "on GitHub, gets NO new review (only a ``respawn_guarded`` "
-                "event). It keys on the SHA alone: fixing the PR body, a "
-                "label or CI without a new commit does not trigger a "
-                "re-review. To force one, push a new commit, pass a "
-                "different ``head_sha``, or pass ``findings``. It only "
-                "applies to cards whose completion_contract is a PR URL; "
-                "``local-only`` and ``OWNER/REPO`` cards are never deduped."
+                "Optional structured facts about this verdict, persisted on "
+                "the closed run exactly like ``kanban_complete`` metadata "
+                "(for example ``head_sha`` of the PR head you reviewed, "
+                "``findings``)."
             ),
             "additionalProperties": True,
         },

@@ -498,8 +498,6 @@ def board_exists(board: Optional[str] = None) -> bool:
     return _dir_holds_board(board_dir(slug))
 
 
-
-
 def _explicit_board_slug(board: Optional[str]) -> Optional[str]:
     """Explicit caller intent: a direct ``board=`` argument, else the scoped
     ``--board`` context (CLI ``hermes kanban --board``, dashboard plugin_api);
@@ -3474,9 +3472,8 @@ def request_changes(
     gating reapplied. Returns ``(ok, implementer | reason)``.
 
     ``metadata`` persists onto the closed run exactly like ``complete_task``'s
-    ``metadata`` — a reviewer's ``changes_requested`` verdict can carry a
-    ``head_sha`` key so a later dispatcher tick can tell whether this verdict
-    is still current for the PR before respawning a fresh reviewer run."""
+    ``metadata`` — a reviewer's ``changes_requested`` verdict can carry
+    structured facts such as the reviewed ``head_sha`` or ``findings``."""
     reason = str(redact_review_value(reason or "")).strip()
     if not reason:
         return False, "reason is required"
@@ -4063,6 +4060,7 @@ def board_stats(conn: sqlite3.Connection) -> dict:
         "by_assignee": by_assignee,
         "oldest_ready_age_seconds": oldest_ready_age,
         "now": now,
+        "guard_events_24h": guard_event_counts(conn, window_seconds=86400),
     }
 
 
@@ -4348,6 +4346,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
+from hermes_cli.kanban_db_respawn_guard import guard_event_counts
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

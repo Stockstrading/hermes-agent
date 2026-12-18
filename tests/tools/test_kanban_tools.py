@@ -1801,14 +1801,3 @@ def test_schedule_schema_documents_naive_utc_and_past_timestamps():
     text = KANBAN_SCHEDULE_SCHEMA["description"]
     assert "read as UTC" in text and "explicit UTC offset" in text
     assert "already in the past" in text
-
-
-def test_head_sha_dedup_rule_is_documented_in_review_schemas():
-    from tools.kanban_tools_schemas import (
-        KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA)
-
-    changes = KANBAN_REQUEST_CHANGES_SCHEMA["parameters"]["properties"]["metadata"]["description"]
-    assert "SAME full ``head_sha``" in changes and "``findings``" in changes
-    assert "local-only" in changes
-    review = KANBAN_REQUEST_REVIEW_SCHEMA["parameters"]["properties"]["metadata"]["description"]
-    assert "head_sha" in review
