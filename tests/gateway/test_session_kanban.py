@@ -207,6 +207,67 @@ def test_forced_review_skill_failure_is_fail_open_but_own_skill_failure_still_ra
         session_kanban._run_task_turns(_Agent(), frame, [], context3)
 
 
+def test_forced_review_skill_text_reaches_conversation_exactly_once(monkeypatch):
+    """The resolved ``sdlc-review`` text is part of the prompt sent to the model, once, in both the
+    plain and the overlap case (task also asks for it, so it is already loaded and not re-added)."""
+    import agent.skill_commands as sc
+    from gateway import session_kanban
+
+    prompts = []
+
+    class _Agent:
+        session_id = 'sess-1'
+
+        def run_conversation(self, prompt, conversation_history=None):
+            prompts.append(prompt)
+            return {'completed': True, 'final_response': prompt}
+
+    monkeypatch.setattr('agent.kanban_turn_recovery.recover_failed_kanban_turns', lambda *a, **kw: None)
+
+    def fake_build(identifiers, task_id=None, excluded_loaded_names=None):
+        names = [n for n in identifiers if n not in (excluded_loaded_names or set())]
+        return '\n\n'.join(f'SKILL-TEXT[{n}]' for n in names), list(names), []
+    monkeypatch.setattr(sc, 'build_preloaded_skills_prompt', fake_build)
+    frame = {'text': 'work kanban task t1'}
+
+    plain = {'skills': ['own-skill', 'sdlc-review'], 'own_skills': ['own-skill'],
+             'forced_review_skill': 'sdlc-review', 'context': '', 'task_id': 't1', 'goal_mode': False}
+    session_kanban._run_task_turns(_Agent(), frame, [], plain)
+    assert prompts[-1].count('SKILL-TEXT[sdlc-review]') == 1
+    assert prompts[-1].count('SKILL-TEXT[own-skill]') == 1
+
+    overlap = {'skills': ['sdlc-review'], 'own_skills': ['sdlc-review'],
+               'forced_review_skill': 'sdlc-review', 'context': '', 'task_id': 't1', 'goal_mode': False}
+    session_kanban._run_task_turns(_Agent(), frame, [], overlap)
+    assert prompts[-1].count('SKILL-TEXT[sdlc-review]') == 1
+
+
+def test_review_lane_unresolvable_own_skill_raises_even_when_forced_skill_resolves(monkeypatch):
+    """Behaviour change pinned on purpose: a review-lane task whose OWN skill is unresolvable now
+    raises ``kanban_skills_unavailable`` even though ``sdlc-review`` resolves (it used to run,
+    because the merged list counted the forced skill as 'something loaded')."""
+    import agent.skill_commands as sc
+    from gateway import session_kanban
+
+    class _Agent:
+        session_id = 'sess-1'
+
+        def run_conversation(self, prompt, conversation_history=None):
+            return {'completed': True, 'final_response': prompt}
+
+    monkeypatch.setattr('agent.kanban_turn_recovery.recover_failed_kanban_turns', lambda *a, **kw: None)
+
+    def fake_build(identifiers, task_id=None, excluded_loaded_names=None):
+        if identifiers == ['typo']:
+            return '', [], ['typo']
+        return 'SKILL-TEXT', list(identifiers), []
+    monkeypatch.setattr(sc, 'build_preloaded_skills_prompt', fake_build)
+    context = {'skills': ['typo', 'sdlc-review'], 'own_skills': ['typo'],
+               'forced_review_skill': 'sdlc-review', 'context': '', 'task_id': 't1', 'goal_mode': False}
+    with pytest.raises(ValueError, match='kanban_skills_unavailable'):
+        session_kanban._run_task_turns(_Agent(), {'text': 'x'}, [], context)
+
+
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
     from contextlib import closing
     from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
