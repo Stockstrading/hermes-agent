@@ -576,10 +576,16 @@ class _StatusRejected(Exception):
 _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatcher/claim path"
 
 
+_ESCALATED_MSG = ("{tid} carries an unresolved block-loop escalation; the dashboard cannot clear it. "
+                  "Run `hermes kanban unblock {tid}` from a terminal, then move it.")
+
+
 def _drag_to(conn, task_id: str, s: str) -> bool:
     """Drag-drop into ready/todo/triage: blocked/scheduled -> ready re-opens via ``unblock_task``;
     leaving ``review`` goes through ``reopen_review_task`` (stale-run recovery, parent re-gate,
-    ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query."""
+    ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query.
+    An escalated triage card is refused by ``_set_status_direct`` (the dashboard never resolves
+    an escalation: its token proves no human is present, see ``kanban_db.unblock_task``)."""
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
     if s == "ready" and current and current.status in ("blocked", "scheduled"):
         return kanban_db.unblock_task(conn, task_id)
@@ -648,6 +654,10 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
         return
+    current = kanban_db.get_task(conn, task_id)
+    if (s != "triage" and current is not None and current.status == "triage"
+            and kanban_db.task_has_unresolved_block_loop(conn, task_id)):
+        raise _conflict(_ESCALATED_MSG.format(tid=task_id))
     blockers = _parents_blocking_ready(conn, task_id) if s == "ready" else []
     if blockers:
         names = ", ".join(f"{p['title']!r} ({p['id']}, status={p['status']})" for p in blockers)
@@ -750,6 +760,11 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
             (task_id,)).fetchone()
         if prev is None:
+            return False
+        # An escalated triage card only leaves triage through ``kanban_db.unblock_task``
+        # (PR12 round 8: a drag to ``todo`` used to slip past a ``ready``-only check).
+        if (prev["status"] == "triage" and new_status != "triage"
+                and kanban_db.task_has_unresolved_block_loop(conn, task_id)):
             return False
         if prev["status"] == "running" and new_status == "ready":
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
