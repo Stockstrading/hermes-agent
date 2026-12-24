@@ -21,14 +21,14 @@ class TestGetWorkerResourceConfig:
 
     def test_defaults_when_config_empty(self):
         """Returns default limits when config is absent or empty."""
-        with patch("hermes_cli.kanban_db_dispatch.load_config_readonly", return_value=None):
+        with patch("hermes_cli.config.load_config_readonly", return_value=None):
             mem_mb, cpu_quota = _get_worker_resource_config()
             assert mem_mb == WORKER_MEMORY_DEFAULT_MB
             assert cpu_quota == WORKER_CPU_QUOTA_DEFAULT
 
     def test_defaults_when_kanban_section_missing(self):
         """Returns defaults when kanban section not in config."""
-        with patch("hermes_cli.kanban_db_dispatch.load_config_readonly", return_value={}):
+        with patch("hermes_cli.config.load_config_readonly", return_value={}):
             mem_mb, cpu_quota = _get_worker_resource_config()
             assert mem_mb == WORKER_MEMORY_DEFAULT_MB
             assert cpu_quota == WORKER_CPU_QUOTA_DEFAULT
@@ -36,7 +36,7 @@ class TestGetWorkerResourceConfig:
     def test_reads_custom_memory_limit(self):
         """Reads custom worker_memory_mb from config."""
         with patch(
-            "hermes_cli.kanban_db_dispatch.load_config_readonly",
+            "hermes_cli.config.load_config_readonly",
             return_value={"kanban": {"worker_memory_mb": 2048}},
         ):
             mem_mb, cpu_quota = _get_worker_resource_config()
@@ -46,7 +46,7 @@ class TestGetWorkerResourceConfig:
     def test_reads_custom_cpu_quota(self):
         """Reads custom worker_cpu_quota from config."""
         with patch(
-            "hermes_cli.kanban_db_dispatch.load_config_readonly",
+            "hermes_cli.config.load_config_readonly",
             return_value={"kanban": {"worker_cpu_quota": "200%"}},
         ):
             mem_mb, cpu_quota = _get_worker_resource_config()
@@ -61,14 +61,14 @@ class TestGetWorkerResourceConfig:
             ({"kanban": {"worker_memory_mb": -512}}, WORKER_MEMORY_DEFAULT_MB),  # negative
         ]
         for config, expected_mem in test_cases:
-            with patch("hermes_cli.kanban_db_dispatch.load_config_readonly", return_value=config):
+            with patch("hermes_cli.config.load_config_readonly", return_value=config):
                 mem_mb, _ = _get_worker_resource_config()
                 assert mem_mb == expected_mem
 
     def test_config_load_exception_fallback(self):
         """Falls back to defaults on config load exceptions."""
         with patch(
-            "hermes_cli.kanban_db_dispatch.load_config_readonly",
+            "hermes_cli.config.load_config_readonly",
             side_effect=Exception("config read failed"),
         ):
             mem_mb, cpu_quota = _get_worker_resource_config()
