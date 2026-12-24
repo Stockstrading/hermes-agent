@@ -19,6 +19,10 @@ from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+# Outcomes that are not failures for a check with no app pin to compare against -- only
+# used in the branch-rules-fallback path (see collect_acceptance), never for a repo-declared
+# required check (those must still resolve to an actual "success").
+_PASSING_WHEN_UNPINNED = {"neutral", "skipped"}
 
 
 def validate_contract(value: str | None) -> str:
@@ -34,7 +38,6 @@ def validate_contract(value: str | None) -> str:
 # ~/bin/gh mints a GitHub App token per call. HERMES_GH_BIN overrides.
 _GH_WRAPPER = os.path.expanduser("~ubuntu/bin/gh")
 _GH = os.environ.get("HERMES_GH_BIN") or (_GH_WRAPPER if os.access(_GH_WRAPPER, os.X_OK) else "gh")
-_PASSING_WHEN_UNPINNED = {"success", "neutral", "skipped"}
 
 
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
@@ -49,6 +52,14 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
                                 text=True, encoding="utf-8", errors="replace", timeout=30,
                                 check=True, env=_gh_env(profile_home))
     except subprocess.CalledProcessError as exc:
+        # A rate-limited 403/429 ("API rate limit exceeded" / "secondary rate limit") is a
+        # transient API limit, never an access denial: checked first so it can never be read
+        # as the GitHub-Free-plan "branch rules unavailable" 403 and take the fallback.
+        # "abuse detection" is GitHub's older wording for the secondary limit ("You have
+        # triggered an abuse detection mechanism"); it carries no "rate limit" text, so it
+        # is matched explicitly or it would fall through to the denial path and fail open.
+        if re.search(r"rate limit|abuse detection", exc.stderr or "", re.IGNORECASE):
+            raise _GateRateLimitError(f"rate limited on {endpoint.split('?')[0]}") from None
         # 401/403/404 = the login cannot see this repository (wrong profile identity
         # or missing grant), not a transient API failure. Persist only the status
         # code + endpoint, never gh's stderr (credentials/host details).
@@ -64,52 +75,32 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
     return value
 
 
-def fetch_pr_head_sha(contract: str, published_pr: str | None = None, assignee: str | None = None) -> str | None:
-    """Live head SHA for the PR named by ``contract``/``published_pr``, or ``None``.
-
-    Minimal sibling of :func:`collect_acceptance`: a single GraphQL round
-    trip for just ``headRefOid``, skipping the required-checks machinery
-    entirely. Used by the review-dedupe guard (``kanban_db_dispatch``) to
-    decide whether a prior reviewer verdict is still current — that guard
-    must fail CLOSED (spawn a real reviewer) whenever this cannot prove the
-    head SHA, so every failure mode here (bad contract, private repo,
-    closed PR, network/auth error) returns ``None`` rather than raising.
-    """
-    try:
-        profile_home = _assignee_profile_home(assignee)
-        declared = _PR.fullmatch(contract)
-        url = contract if declared else published_pr
-        match = _PR.fullmatch(url or "")
-        if not match or (not declared and match[1] != contract) or (declared and published_pr and published_pr != contract):
-            return None
-        repo, number = match[1], int(match[2])
-        owner, name = repo.split("/")
-        query = (
-            f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{'
-            f'pullRequest(number:{number:d}){{headRefOid state}}}}}}'
-        )
-        repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
-        if repository is None:
-            return None
-        pr = repository.get("pullRequest")
-        if pr is None:
-            return None
-        sha = pr.get("headRefOid")
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-            return None
-        if pr.get("state") not in {"OPEN", "MERGED"}:
-            return None
-        return sha
-    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
-        # Never raise into a dispatcher tick: any resolution failure here must
-        # fail closed into "spawn for real", never into a silent skip.
-        return None
-
-
 class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
     an infrastructure blip to retry."""
+
+
+class _GateRateLimitError(RuntimeError):
+    """gh was rate limited (primary or secondary limit): transient, retry later.
+    Deliberately NOT a ``_GateAuthError`` so the branch-rules denial fallback never
+    catches it -- the acceptance gate fails closed (``infra``) instead."""
+
+
+def _resolve_contract_pr(contract: str, published_pr: str | None) -> tuple[re.Match[str], str | None] | None:
+    """The PR ``match`` and resolved ``url`` for ``(contract, published_pr)``, or ``None``.
+
+    Shared by :func:`fetch_pr_head_sha` and :func:`collect_acceptance`: a ``contract`` that is
+    itself a declared PR URL must agree with a non-empty ``published_pr``; otherwise the task's
+    own declared contract decides the URL and ``published_pr`` is informational only.
+    """
+    declared = _PR.fullmatch(contract)
+    url = contract if declared else published_pr
+    match = _PR.fullmatch(url or "")
+    if not match or (not declared and match[1] != contract) or (declared and published_pr and published_pr != contract):
+        return None
+    return match, url
+
 
 
 def _gh_env(profile_home: str | None) -> dict[str, str] | None:
@@ -155,6 +146,90 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
 
 
+def fetch_pr_head_sha(contract: str, published_pr: str | None = None,
+                      assignee: str | None = None) -> str | None:
+    """Live head SHA for the PR named by ``contract``/``published_pr``, or ``None``.
+
+    Minimal sibling of :func:`collect_acceptance`: a single GraphQL round trip for just
+    ``headRefOid``, skipping the required-checks machinery entirely. Used by the review-dedupe
+    guard (``kanban_db_dispatch``) to decide whether a prior reviewer verdict is still current
+    -- that guard must fail CLOSED (spawn a real reviewer) whenever this cannot prove the head
+    SHA, so every failure mode here (bad contract, private repo, closed PR, network/auth error)
+    returns ``None`` rather than raising.
+    """
+    try:
+        profile_home = _assignee_profile_home(assignee)
+        resolved = _resolve_contract_pr(contract, published_pr)
+        if resolved is None:
+            return None
+        match, _url = resolved
+        repo, number = match[1], int(match[2])
+        owner, name = repo.split("/")
+        query = (
+            f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{'
+            f'pullRequest(number:{number:d}){{headRefOid state}}}}}}'
+        )
+        repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
+        if repository is None:
+            return None
+        pr = repository.get("pullRequest")
+        if pr is None:
+            return None
+        sha = pr.get("headRefOid")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return None
+        if pr.get("state") not in {"OPEN", "MERGED"}:
+            return None
+        return sha
+    except (_GateAuthError, _GateRateLimitError, OSError, subprocess.SubprocessError, ValueError,
+            KeyError, TypeError, IndexError, AttributeError):
+        # Never raise into a dispatcher tick: any resolution failure here must fail
+        # closed into "spawn for real", never into a silent skip. AttributeError covers a
+        # malformed GraphQL shape (e.g. {"data": {"repository": []}}) where .get()/dict
+        # access on a non-dict value would otherwise escape -- the docstring promises this
+        # never raises.
+        return None
+
+
+def _resolve_required_checks(required: set[tuple[str, int | None]], graphql_required: bool,
+                             rules_denied_exc: Exception | None,
+                             ran_checks: set[tuple[str, None]]) -> tuple[set, str | None, frozenset]:
+    """The final required-checks set, its ``required_source`` label (``None`` when the
+    set is exactly what GraphQL + the rulesets REST call declared, with nothing to disclose),
+    and the subset of that final set whose membership came ONLY from the branch-rules-denied
+    fallback (never from an ordinary GraphQL/rulesets declaration) -- the caller's neutral/
+    skipped carve-out must key on this, not on "no app pin", so a genuinely repo-declared
+    required check with no app pin still has to resolve to an actual "success".
+
+    Raises ``rules_denied_exc`` unchanged when the rules/branches denial was not the
+    GitHub-Free-plan 403/404 shape: a 401 on the SAME login that just read the PR fine is an
+    identity problem, never "no governance configured", and must fail closed rather than be
+    read as a plan limitation. Rate limits never reach this function: ``_api`` raises them
+    as ``_GateRateLimitError`` (not a ``_GateAuthError``), so they fail closed as ``infra``
+    before any denial handling.
+    """
+    if rules_denied_exc is not None:
+        if not re.search(r"HTTP 40[34]", str(rules_denied_exc)):
+            raise rules_denied_exc
+        if graphql_required:
+            # GraphQL already declared >=1 required check: the denied rulesets call may have
+            # required more. Never drop that possibility silently -- merge every check that
+            # actually ran on the head in ADDITIVELY on top of the known GraphQL set, so a
+            # real failure on an unlisted check is still caught. Only the genuinely-added
+            # entries (not already GraphQL-declared) are fallback-origin.
+            return (required | ran_checks, ("graphql-required checks + fallback: all checks that ran on "
+                                            "the head (rules/branches denied on this plan)"),
+                    frozenset(ran_checks - required))
+        return (set(ran_checks), "fallback: all checks that ran on the head (no branch rules available on this plan)",
+                frozenset(ran_checks))
+    # No GraphQL branch protection AND an ordinary (non-denied) empty rules/branches response:
+    # genuinely no CI governance is declared for this branch. Never promote "whatever happened
+    # to run" into "required" here -- that silently accepts any check outcome for a repo with
+    # zero configured governance. Return the (empty) required set unchanged; the caller's
+    # `if not required` path reports ok=False with local-only-contract guidance.
+    return required, None, frozenset()
+
+
 def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
@@ -163,12 +238,11 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
-        declared = _PR.fullmatch(contract)
-        url = contract if declared else published_pr
-        match = _PR.fullmatch(url or "")
-        if not match or (not declared and match[1] != contract) or (declared and published_pr and published_pr != contract):
+        resolved = _resolve_contract_pr(contract, published_pr)
+        if resolved is None:
             receipt["detail"] = "Supply metadata.published_pr matching the persisted completion contract."
             return receipt
+        match, url = resolved
         repo, number = match[1], int(match[2])
         receipt["pr_url"] = url
         owner, name = repo.split("/")
@@ -184,13 +258,17 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
+        graphql_required = bool(required)
+        rules_denied_exc: _GateAuthError | None = None
         try:
             rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
                          paginate=True, profile_home=profile_home)
-        except _GateAuthError:
-            # local patch: the PR itself was just read with this login, so a 403/404 on the
-            # branch-rules endpoint is the plan (GitHub Free private repo exposes no rules),
-            # not an identity failure. No rules -> fall back to every check on the head.
+        except _GateAuthError as exc:
+            # Record the denial instead of silently discarding it: whether it is safe to
+            # treat as "this plan has no rulesets" (vs. an identity failure to fail closed
+            # on) is decided below, once we know the HTTP status and what GraphQL already
+            # declared required.
+            rules_denied_exc = exc
             rules = []
         for page in rules:
             for rule in page:
@@ -204,13 +282,15 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("Incomplete check-run pagination")
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
-        fallback = not required
-        if fallback:
-            required = {(r["name"], None) for r in runs} | {(s["context"], None) for s in statuses}
-            receipt["required_source"] = "all checks on head (no branch rules available on this plan)"
+        ran_checks = {(r["name"], None) for r in runs} | {(s["context"], None) for s in statuses}
+        required, required_source, fallback_origin = _resolve_required_checks(required, graphql_required,
+                                                                               rules_denied_exc, ran_checks)
+        if required_source:
+            receipt["required_source"] = required_source
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
-            receipt["detail"] = "No repository-required checks are configured and no checks ran on the head; explicitly use a local-only contract for non-CI tasks."
+            receipt["detail"] = ("No repository-required checks are configured and no checks ran on the head; "
+                                 "explicitly use a local-only contract for non-CI tasks.")
             return receipt
         outcomes = []
         for context, app_id in sorted(required, key=str):
@@ -226,7 +306,14 @@ def collect_acceptance(contract: str, published_pr: str | None,
                 is_run = "conclusion" in check
                 outcome = check.get("conclusion") if is_run else check["state"]
                 classification = _classify(check, sha, outcome, is_run)
-                if fallback and classification == "infra" and outcome in _PASSING_WHEN_UNPINNED:
+                if (context, app_id) in fallback_origin and classification == "infra" and outcome in _PASSING_WHEN_UNPINNED:
+                    # Only a check whose required-ness came from the branch-rules-denied
+                    # fallback (never a genuinely GraphQL/rulesets-declared required check,
+                    # even an unpinned one) has nothing for _classify's conservative default
+                    # (infra on an unrecognised-but-non-failing outcome -- "neutral"/"skipped")
+                    # to check -- without this it would block every branch-rules-denied or
+                    # no-rules repo on its own non-blocking checks. A declared required check
+                    # never takes this path, pinned or not.
                     classification = "success"
                 outcomes.append(classification)
                 receipt["checks"].append({"name": context, "id": check["id"],
@@ -247,7 +334,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
                        detail=f"GitHub refused the acceptance read ({exc}) as {login}; "
                               "fix that profile's GitHub credentials/access to the repository, then retry completion.")
         return receipt
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
+    except (_GateRateLimitError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+            IndexError):
+        # A rate limit lands here too (fail closed as infra), never in the denial fallback.
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
         receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
         return receipt

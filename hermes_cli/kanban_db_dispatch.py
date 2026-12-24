@@ -26,6 +26,11 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_db_respawn_guard import (
+    RESPAWN_GUARD_PR_URL_RE,
+    RESPAWN_GUARD_PR_WINDOW,
+    respawn_guard_event_due,
+)
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 if TYPE_CHECKING:
@@ -79,14 +84,6 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # wall, burning a worker slot every tick for hours. Overridable via
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
-
-# Within this window a GitHub PR URL in a comment blocks re-spawn.
-_RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
-
-_RESPAWN_GUARD_PR_URL_RE = re.compile(
-    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
-    re.IGNORECASE,
-)
 
 _RESPAWN_GUARD_PR_URL_PARTS_RE = re.compile(
     r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", re.IGNORECASE)
@@ -976,13 +973,6 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
             "(claim_lock=%r, worker_pid=%r)", tid, row["claim_lock"], pid,
         )
     return reconciled
-
-
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
 
 
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
@@ -2148,7 +2138,8 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
+    (quota/auth pattern; skipped when the latest run is in
+    ``_SUPERSEDING_RUN_OUTCOMES``, #119070 follow-up), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
@@ -2202,7 +2193,9 @@ def check_respawn_guard(
     # benign commands such as ``claude auth status`` (#117097).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+    # Latest run already superseded the stamp (review verdict/block/completion): history, not a blocker.
+    superseded = latest_outcome in _SUPERSEDING_RUN_OUTCOMES
+    if err and not superseded and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
@@ -2238,11 +2231,11 @@ def check_respawn_guard(
     )
 
     def _names_new_pr(body: str) -> bool:
-        if not _RESPAWN_GUARD_PR_URL_RE.search(body):
+        if not RESPAWN_GUARD_PR_URL_RE.search(body):
             return False
         return any(f"#{r.rsplit('#', 1)[-1]}" not in known for r in _pr_url_refs(body) - known)
 
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _names_new_pr(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
@@ -2270,7 +2263,7 @@ def review_dedupe_enabled() -> bool:
         return True
 
 
-_REVIEW_DEDUPE_PR_URL_RE = _RESPAWN_GUARD_PR_URL_RE
+_REVIEW_DEDUPE_PR_URL_RE = RESPAWN_GUARD_PR_URL_RE
 
 
 def _task_pr_contract(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -2925,9 +2918,11 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # Persist only when new information (see ``respawn_guard_event_due``); the spawn is still skipped every tick.
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                if respawn_guard_event_due(conn, task_id, guard_reason, now=int(time.time())):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     # Review-lane dedupe: check_respawn_guard never guards the review lane (it is
@@ -3930,3 +3925,4 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli.kanban_db_run_outcomes import _SUPERSEDING_RUN_OUTCOMES, _error_fingerprint
