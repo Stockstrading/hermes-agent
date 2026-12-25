@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from hermes_cli.kanban_db_respawn_guard import (
     RESPAWN_GUARD_PR_WINDOW,
     comment_names_new_pr,
+    note_skipped_nonspawnable,
     describe_suppression,  # noqa: F401  (re-export: gateway watcher + kanban_ops)
     respawn_guard_event_due,
 )
@@ -2055,13 +2056,7 @@ def _dispatch_lane_task(
         # else happened on the card since (reassign, comment) — not one row per tick forever,
         # and not one row per foreign home per tick on a shared board (#101015).
         if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+            note_skipped_nonspawnable(conn, task_id, assignee)
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2091,11 +2086,8 @@ def _dispatch_lane_task(
                     _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
-    # Review-lane dedupe: check_respawn_guard never guards the review lane (it is
-    # the handoff's INPUT, not a duplicate-work signal — see its docstring), so this
-    # is the dedicated check for "nothing has changed since the last reviewer
-    # verdict" (#review_dedupe). Only a real check — no DB write — so dry_run can
-    # safely skip the spawn attribution below without the replay side effects.
+    # Review-lane dedupe: check_respawn_guard never guards the review lane, so this is the
+    # dedicated "nothing changed since the last verdict" check (no DB write on dry_run).
     if replay_review_if_unchanged(conn, task_id, assignee, lane=lane, dry_run=dry_run):
         return False  # resolved without a worker; a lost race falls through to the normal claim
 

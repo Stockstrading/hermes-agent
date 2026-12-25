@@ -191,3 +191,16 @@ def describe_suppression(results: Iterable[Optional[Any]]) -> str:
     if pressure:
         parts.append(f"memory_pressure={pressure}")
     return ", ".join(parts)
+
+
+def note_skipped_nonspawnable(conn: sqlite3.Connection, task_id: str, assignee: str) -> None:
+    """Append ``skipped_nonspawnable`` unless it is already the card's newest event for this assignee."""
+    from hermes_cli import kanban_db as _kb
+
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+        if (last is None or last["kind"] != "skipped_nonspawnable"
+                or last["payload"] != _kb._json_or_null({"assignee": assignee})):
+            _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
