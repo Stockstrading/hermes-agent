@@ -12,8 +12,11 @@ from unittest.mock import patch
 import pytest
 
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_worker_scope as kws
 from tools import process_registry as pr
-from tests.hermes_cli.test_kanban_gateway_restart_handoff import worker_setup  # noqa: F401
+from tests.hermes_cli import test_kanban_gateway_restart_handoff as _handoff
+
+worker_setup = _handoff.worker_setup
 
 
 def _cfg(value):
@@ -24,26 +27,26 @@ class TestWorkerScopeProperties:
     @pytest.mark.parametrize("value", [None, ""])
     def test_off_by_default(self, value):
         with _cfg(value):
-            assert kbd._worker_scope_properties() == []
+            assert kws.worker_scope_properties() == []
 
     @pytest.mark.parametrize("cfg", [None, {}, {"kanban": None}, {"kanban": {}}])
     def test_off_when_config_missing(self, cfg):
         with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
-            assert kbd._worker_scope_properties() == []
+            assert kws.worker_scope_properties() == []
 
     def test_valid_quota(self):
         with _cfg("200%"):
-            assert kbd._worker_scope_properties() == ["CPUQuota=200%"]
+            assert kws.worker_scope_properties() == ["CPUQuota=200%"]
 
     @pytest.mark.parametrize("bad", ["abc", "200", "0%", "-5%", "1.5%", 100, "100% ; rm", "%"])
     def test_invalid_is_ignored_and_warned(self, bad, caplog):
         with _cfg(bad), caplog.at_level("WARNING"):
-            assert kbd._worker_scope_properties() == []
+            assert kws.worker_scope_properties() == []
         assert any("worker_cpu_quota" in r.getMessage() for r in caplog.records)
 
     def test_unreadable_config_is_warned_not_raised(self, caplog):
         with patch("hermes_cli.config.load_config_readonly", side_effect=OSError("boom")), caplog.at_level("WARNING"):
-            assert kbd._worker_scope_properties() == []
+            assert kws.worker_scope_properties() == []
         assert any("unreadable" in r.getMessage() for r in caplog.records)
 
 
@@ -56,7 +59,7 @@ def test_scope_builder_adds_properties_in_single_systemd_run():
     assert "CPUQuota=100%" not in pr._systemd_scope_argv("/usr/bin/systemd-run", "u", "worker")
 
 
-def _managed_spawn(worker_setup, monkeypatch, quota):  # noqa: F811
+def _managed_spawn(worker_setup, monkeypatch, quota):
     workspace, task = worker_setup
     spawned: list[list[str]] = []
 
@@ -75,7 +78,7 @@ def _managed_spawn(worker_setup, monkeypatch, quota):  # noqa: F811
 
 
 @pytest.mark.platforms("linux")
-def test_managed_spawn_puts_cap_in_the_single_scope(worker_setup, monkeypatch):  # noqa: F811
+def test_managed_spawn_puts_cap_in_the_single_scope(worker_setup, monkeypatch):
     cmd = _managed_spawn(worker_setup, monkeypatch, "100%")
     assert cmd.count("/usr/bin/systemd-run") == 1  # no nested second scope
     sep = cmd.index("--")
@@ -84,14 +87,14 @@ def test_managed_spawn_puts_cap_in_the_single_scope(worker_setup, monkeypatch): 
 
 
 @pytest.mark.platforms("linux")
-def test_managed_spawn_default_has_no_cpu_cap(worker_setup, monkeypatch):  # noqa: F811
+def test_managed_spawn_default_has_no_cpu_cap(worker_setup, monkeypatch):
     cmd = _managed_spawn(worker_setup, monkeypatch, None)
     assert not any(a.startswith("CPUQuota=") for a in cmd)
     assert "MemoryMax=536870912" in cmd
 
 
 @pytest.mark.platforms("linux")
-def test_managed_spawn_invalid_quota_does_not_break_spawn(worker_setup, monkeypatch):  # noqa: F811
+def test_managed_spawn_invalid_quota_does_not_break_spawn(worker_setup, monkeypatch):
     cmd = _managed_spawn(worker_setup, monkeypatch, "200")
     assert not any(a.startswith("CPUQuota=") for a in cmd)
     assert cmd.count("/usr/bin/systemd-run") == 1

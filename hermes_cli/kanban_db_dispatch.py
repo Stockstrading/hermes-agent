@@ -1837,11 +1837,6 @@ MEMORY_GUARD_MB_PER_WORKER = 512
 DERIVED_MAX_IN_PROGRESS_FLOOR = 2
 DERIVED_MAX_IN_PROGRESS_CEILING = 8
 
-# Optional per-worker CPU cap, applied inside the one restart-safe systemd scope
-# (tools.process_registry._systemd_scope_argv). Memory is already capped there
-# (MemoryMax; TERMINAL_LOCAL_MEMORY_MAX_MB tightens it), so there is no second knob.
-_CPU_QUOTA_RE = re.compile(r"^[1-9]\d{0,5}%$")
-
 
 def _system_memory_sample() -> dict:
     """Best-effort system memory snapshot (KiB values), ``{}`` when unknown.
@@ -2713,28 +2708,6 @@ def _open_worker_log(task: Task, board: Optional[str]):
     return open(log_path, "ab")
 
 
-def _worker_scope_properties() -> list[str]:
-    """Extra systemd properties for the worker scope from ``kanban.worker_cpu_quota``.
-
-    Default (unset / ``None`` / ``""``) is OFF: no property is added. A value must
-    match ``^[1-9]\\d*%$`` (e.g. ``"100%"``); anything else logs a warning and is
-    ignored, so a config typo can never make ``systemd-run`` reject every spawn.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-        kanban = (load_config_readonly() or {}).get("kanban") or {}
-        quota = kanban.get("worker_cpu_quota")
-    except Exception as exc:
-        _kb._log.warning("kanban.worker_cpu_quota unreadable, CPU cap off: %s", exc)
-        return []
-    if quota is None or quota == "":
-        return []
-    if not isinstance(quota, str) or not _CPU_QUOTA_RE.match(quota.strip()):
-        _kb._log.warning("Ignoring invalid kanban.worker_cpu_quota=%r (expected e.g. '100%%')", quota)
-        return []
-    return [f"CPUQuota={quota.strip()}"]
-
-
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     """Wrap a systemd-hosted dispatcher's worker in the shared restart-safe scope.
 
@@ -2764,15 +2737,12 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
                 "the claimed task has no current run id"
             )
         return command
-
-    extra = _worker_scope_properties()
-    kwargs = {"extra_properties": extra} if extra else {}
+    from hermes_cli.kanban_worker_scope import scope_kwargs
     return restart_safe_gateway_child_argv(
         command,
         unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
         require_restart_safe_scope=True,
-        outlives_parent=True,
-        **kwargs,
+        outlives_parent=True, **scope_kwargs(),
     ).argv
 
 

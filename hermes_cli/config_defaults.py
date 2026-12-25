@@ -1968,11 +1968,6 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
-        # Optional per-worker CPU cap (systemd CPUQuota, e.g. "100%" = one core). Default None = OFF.
-        # Applied inside the existing restart-safe worker scope (managed systemd hosts only); an
-        # invalid value is ignored with a warning. Memory is capped by that scope already
-        # (see TERMINAL_LOCAL_MEMORY_MAX_MB), so there is no separate memory key.
-        "worker_cpu_quota": None,
     },
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
