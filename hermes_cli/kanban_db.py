@@ -4217,4 +4217,4 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_terminal_timeout_env,
 )
 
-from hermes_cli.kanban_db_reopen import invalidate_descendants_for_parent_reopen  # noqa: E402,F401
+from hermes_cli.kanban_db_reopen import invalidate_descendants_for_parent_reopen

@@ -29,7 +29,7 @@ from hermes_cli.kanban_db_respawn_guard import (
     RESPAWN_GUARD_PR_WINDOW,
     comment_names_new_pr,
     note_skipped_nonspawnable,
-    describe_suppression,  # noqa: F401  (re-export: gateway watcher + kanban_ops)
+    describe_suppression,
     respawn_guard_event_due,
 )
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -2948,7 +2948,7 @@ from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
 # Review gate lives in its own sibling (file-size ratchet).
-from hermes_cli.kanban_db_review_gate import (  # noqa: E402
+from hermes_cli.kanban_db_review_gate import (
     _review_cost_gate,
     apply_review_lane_rules,
     replay_review_if_unchanged,

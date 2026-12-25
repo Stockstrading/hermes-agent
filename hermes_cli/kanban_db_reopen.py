@@ -106,4 +106,4 @@ def invalidate_descendants_for_parent_reopen(
     return {"invalidated": invalidated, "terminations": terminations}
 
 
-from hermes_cli import kanban_db as _kb  # noqa: E402  (import-cycle breaking)
+from hermes_cli import kanban_db as _kb

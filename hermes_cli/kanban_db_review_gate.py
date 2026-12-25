@@ -800,4 +800,4 @@ def apply_review_lane_rules(conn: sqlite3.Connection, claimed, assignee: str) ->
             claimed.model_override, claimed.provider_override = fallback
 
 
-from hermes_cli import kanban_db as _kb  # noqa: E402  (import-cycle breaking)
+from hermes_cli import kanban_db as _kb
