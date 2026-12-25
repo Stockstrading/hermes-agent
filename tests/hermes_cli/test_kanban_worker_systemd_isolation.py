@@ -1,157 +1,97 @@
-"""Tests for systemd-run worker resource isolation wrapper.
+"""Optional per-worker CPU cap (kanban.worker_cpu_quota) inside the ONE restart-safe scope.
 
-Verifies that dispatcher-spawned workers are wrapped with systemd resource
-limits (MemoryMax, CPUQuota) when systemd-run is available.
+Regression for hermes-agent#6 review: no second nested ``systemd-run``, default OFF,
+invalid values ignored with a warning (never fail every spawn).
 """
+from __future__ import annotations
 
+import subprocess
 import sys
+from unittest.mock import patch
+
 import pytest
-from pathlib import Path
-from unittest.mock import Mock, patch, MagicMock
-from hermes_cli.kanban_db_dispatch import (
-    _wrap_worker_with_systemd_scope,
-    _get_worker_resource_config,
-    WORKER_MEMORY_DEFAULT_MB,
-    WORKER_CPU_QUOTA_DEFAULT,
-)
+
+from hermes_cli import kanban_db_dispatch as kbd
+from tools import process_registry as pr
+from tests.hermes_cli.test_kanban_gateway_restart_handoff import worker_setup  # noqa: F401
 
 
-class TestGetWorkerResourceConfig:
-    """Test config loading for worker memory and CPU limits."""
-
-    def test_defaults_when_config_empty(self):
-        """Returns default limits when config is absent or empty."""
-        with patch("hermes_cli.config.load_config_readonly", return_value=None):
-            mem_mb, cpu_quota = _get_worker_resource_config()
-            assert mem_mb == WORKER_MEMORY_DEFAULT_MB
-            assert cpu_quota == WORKER_CPU_QUOTA_DEFAULT
-
-    def test_defaults_when_kanban_section_missing(self):
-        """Returns defaults when kanban section not in config."""
-        with patch("hermes_cli.config.load_config_readonly", return_value={}):
-            mem_mb, cpu_quota = _get_worker_resource_config()
-            assert mem_mb == WORKER_MEMORY_DEFAULT_MB
-            assert cpu_quota == WORKER_CPU_QUOTA_DEFAULT
-
-    def test_reads_custom_memory_limit(self):
-        """Reads custom worker_memory_mb from config."""
-        with patch(
-            "hermes_cli.config.load_config_readonly",
-            return_value={"kanban": {"worker_memory_mb": 2048}},
-        ):
-            mem_mb, cpu_quota = _get_worker_resource_config()
-            assert mem_mb == 2048
-            assert cpu_quota == WORKER_CPU_QUOTA_DEFAULT
-
-    def test_reads_custom_cpu_quota(self):
-        """Reads custom worker_cpu_quota from config."""
-        with patch(
-            "hermes_cli.config.load_config_readonly",
-            return_value={"kanban": {"worker_cpu_quota": "200%"}},
-        ):
-            mem_mb, cpu_quota = _get_worker_resource_config()
-            assert mem_mb == WORKER_MEMORY_DEFAULT_MB
-            assert cpu_quota == "200%"
-
-    def test_clamps_invalid_memory(self):
-        """Rejects invalid memory values and falls back to default."""
-        test_cases = [
-            ({"kanban": {"worker_memory_mb": 32}}, WORKER_MEMORY_DEFAULT_MB),  # too low
-            ({"kanban": {"worker_memory_mb": "1024"}}, WORKER_MEMORY_DEFAULT_MB),  # string, not int
-            ({"kanban": {"worker_memory_mb": -512}}, WORKER_MEMORY_DEFAULT_MB),  # negative
-        ]
-        for config, expected_mem in test_cases:
-            with patch("hermes_cli.config.load_config_readonly", return_value=config):
-                mem_mb, _ = _get_worker_resource_config()
-                assert mem_mb == expected_mem
-
-    def test_config_load_exception_fallback(self):
-        """Falls back to defaults on config load exceptions."""
-        with patch(
-            "hermes_cli.config.load_config_readonly",
-            side_effect=Exception("config read failed"),
-        ):
-            mem_mb, cpu_quota = _get_worker_resource_config()
-            assert mem_mb == WORKER_MEMORY_DEFAULT_MB
-            assert cpu_quota == WORKER_CPU_QUOTA_DEFAULT
+def _cfg(value):
+    return patch("hermes_cli.config.load_config_readonly", return_value={"kanban": {"worker_cpu_quota": value}})
 
 
-@pytest.mark.platforms("posix")  # systemd-run is Unix only
-class TestWrapWorkerWithSystemdScope:
-    """Test worker command wrapping with systemd-run."""
+class TestWorkerScopeProperties:
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_off_by_default(self, value):
+        with _cfg(value):
+            assert kbd._worker_scope_properties() == []
 
-    def test_no_wrap_on_windows(self):
-        """On Windows, returns command unchanged."""
-        task = Mock(id="test_task")
-        cmd = ["hermes", "-p", "default", "chat", "-q"]
-        
-        with patch("hermes_cli.kanban_db_dispatch._kb._IS_WINDOWS", True):
-            result = _wrap_worker_with_systemd_scope(task, cmd)
-            assert result == cmd
+    @pytest.mark.parametrize("cfg", [None, {}, {"kanban": None}, {"kanban": {}}])
+    def test_off_when_config_missing(self, cfg):
+        with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+            assert kbd._worker_scope_properties() == []
 
-    def test_no_wrap_when_systemd_run_unavailable(self):
-        """When systemd-run not on PATH, returns command unchanged."""
-        task = Mock(id="test_task")
-        cmd = ["hermes", "-p", "default", "chat", "-q"]
-        
-        with patch("hermes_cli.kanban_db_dispatch._kb._IS_WINDOWS", False):
-            with patch("shutil.which", return_value=None):
-                result = _wrap_worker_with_systemd_scope(task, cmd)
-                assert result == cmd
+    def test_valid_quota(self):
+        with _cfg("200%"):
+            assert kbd._worker_scope_properties() == ["CPUQuota=200%"]
 
-    def test_wraps_with_systemd_run_when_available(self):
-        """When systemd-run is available, wraps command with resource limits."""
-        task = Mock(id="test_task")
-        cmd = ["hermes", "-p", "default", "chat", "-q"]
-        
-        with patch("hermes_cli.kanban_db_dispatch._kb._IS_WINDOWS", False):
-            with patch("shutil.which", return_value="/bin/systemd-run"):
-                with patch(
-                    "hermes_cli.kanban_db_dispatch._get_worker_resource_config",
-                    return_value=(1024, "100%"),
-                ):
-                    result = _wrap_worker_with_systemd_scope(task, cmd)
-        
-        # Expect: systemd-run --user --scope -p MemoryMax=1024M -p CPUQuota=100% -- <cmd>
-        assert result[0] == "systemd-run"
-        assert result[1] == "--user"
-        assert result[2] == "--scope"
-        assert "-p" in result
-        assert "MemoryMax=1024M" in result
-        assert "CPUQuota=100%" in result
-        assert "--" in result
-        # Original command should be at the end, after --
-        split_idx = result.index("--")
-        assert result[split_idx + 1:] == cmd
+    @pytest.mark.parametrize("bad", ["abc", "200", "0%", "-5%", "1.5%", 100, "100% ; rm", "%"])
+    def test_invalid_is_ignored_and_warned(self, bad, caplog):
+        with _cfg(bad), caplog.at_level("WARNING"):
+            assert kbd._worker_scope_properties() == []
+        assert any("worker_cpu_quota" in r.getMessage() for r in caplog.records)
 
-    def test_uses_custom_limits(self):
-        """Uses custom memory and CPU limits from config."""
-        task = Mock(id="test_task")
-        cmd = ["python", "script.py"]
-        
-        with patch("hermes_cli.kanban_db_dispatch._kb._IS_WINDOWS", False):
-            with patch("shutil.which", return_value="/bin/systemd-run"):
-                with patch(
-                    "hermes_cli.kanban_db_dispatch._get_worker_resource_config",
-                    return_value=(2048, "200%"),
-                ):
-                    result = _wrap_worker_with_systemd_scope(task, cmd)
-        
-        assert "MemoryMax=2048M" in result
-        assert "CPUQuota=200%" in result
+    def test_unreadable_config_is_warned_not_raised(self, caplog):
+        with patch("hermes_cli.config.load_config_readonly", side_effect=OSError("boom")), caplog.at_level("WARNING"):
+            assert kbd._worker_scope_properties() == []
+        assert any("unreadable" in r.getMessage() for r in caplog.records)
 
-    def test_preserves_original_command_order(self):
-        """Original command is preserved exactly after -- separator."""
-        task = Mock(id="test_task")
-        cmd = ["hermes", "-p", "my-profile", "chat", "-q", "arg1", "arg2"]
-        
-        with patch("hermes_cli.kanban_db_dispatch._kb._IS_WINDOWS", False):
-            with patch("shutil.which", return_value="/bin/systemd-run"):
-                with patch(
-                    "hermes_cli.kanban_db_dispatch._get_worker_resource_config",
-                    return_value=(1024, "100%"),
-                ):
-                    result = _wrap_worker_with_systemd_scope(task, cmd)
-        
-        split_idx = result.index("--")
-        assert result[split_idx + 1:] == cmd
+
+def test_scope_builder_adds_properties_in_single_systemd_run():
+    argv = pr._systemd_scope_argv("/usr/bin/systemd-run", "u", "worker", extra_properties=["CPUQuota=100%"])
+    assert argv.count("/usr/bin/systemd-run") == 1
+    sep = argv.index("--")
+    assert ["--property", "CPUQuota=100%"] == argv[argv.index("CPUQuota=100%") - 1 : argv.index("CPUQuota=100%") + 1]
+    assert argv.index("CPUQuota=100%") < sep and argv[sep + 1 :] == ["worker"]
+    assert "CPUQuota=100%" not in pr._systemd_scope_argv("/usr/bin/systemd-run", "u", "worker")
+
+
+def _managed_spawn(worker_setup, monkeypatch, quota):  # noqa: F811
+    workspace, task = worker_setup
+    spawned: list[list[str]] = []
+
+    class FakeProc:
+        pid = 4242
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: spawned.append(list(cmd)) or FakeProc())
+    monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
+    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("tools.process_registry._worker_memory_max_bytes", lambda: 536_870_912)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+    with _cfg(quota):
+        assert kbd._default_spawn(task, str(workspace)) == 4242
+    return spawned[-1]
+
+
+@pytest.mark.platforms("linux")
+def test_managed_spawn_puts_cap_in_the_single_scope(worker_setup, monkeypatch):  # noqa: F811
+    cmd = _managed_spawn(worker_setup, monkeypatch, "100%")
+    assert cmd.count("/usr/bin/systemd-run") == 1  # no nested second scope
+    sep = cmd.index("--")
+    assert "CPUQuota=100%" in cmd[:sep] and "MemoryMax=536870912" in cmd[:sep]
+    assert cmd[sep + 1 :] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+
+
+@pytest.mark.platforms("linux")
+def test_managed_spawn_default_has_no_cpu_cap(worker_setup, monkeypatch):  # noqa: F811
+    cmd = _managed_spawn(worker_setup, monkeypatch, None)
+    assert not any(a.startswith("CPUQuota=") for a in cmd)
+    assert "MemoryMax=536870912" in cmd
+
+
+@pytest.mark.platforms("linux")
+def test_managed_spawn_invalid_quota_does_not_break_spawn(worker_setup, monkeypatch):  # noqa: F811
+    cmd = _managed_spawn(worker_setup, monkeypatch, "200")
+    assert not any(a.startswith("CPUQuota=") for a in cmd)
+    assert cmd.count("/usr/bin/systemd-run") == 1

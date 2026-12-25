@@ -1968,17 +1968,10 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
-        # Per-worker memory ceiling for systemd cgroup resource isolation (MB). Unix only; ignored on
-        # Windows. When set to a positive int (default 1024 MB), each dispatcher-spawned worker is
-        # wrapped with systemd-run --scope to enforce a MemoryMax cgroup limit, preventing one runaway
-        # worker from exhausting the shared VM. systemd-run must be available on PATH; if absent, no
-        # wrapper is applied. Set to 0 to disable resource isolation entirely; fractional values are
-        # rejected (fallback to default).
-        "worker_memory_mb": None,
-        # Per-worker CPU quota for systemd cgroup resource isolation. Unix only; ignored on Windows.
-        # Format: a percentage string like "100%" (default, 1 full CPU core). When set, each worker
-        # is wrapped with systemd-run --scope to enforce a CPUQuota cgroup limit. Set to "" or None
-        # to disable CPU quota isolation; invalid values fall back to default.
+        # Optional per-worker CPU cap (systemd CPUQuota, e.g. "100%" = one core). Default None = OFF.
+        # Applied inside the existing restart-safe worker scope (managed systemd hosts only); an
+        # invalid value is ignored with a warning. Memory is capped by that scope already
+        # (see TERMINAL_LOCAL_MEMORY_MAX_MB), so there is no separate memory key.
         "worker_cpu_quota": None,
     },
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
