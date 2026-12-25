@@ -11,6 +11,7 @@ org's private repos (#122689).
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -32,9 +33,17 @@ def validate_contract(value: str | None) -> str:
     return value
 
 
+# local patch (owner-approved): the worker PATH has no ~/bin, so a bare "gh" is the
+# unauthenticated /usr/bin/gh; ~/bin/gh mints a GitHub App token per call. Resolved at
+# call time (no import-time capture, no env override).
+def _gh_bin() -> str:
+    wrapper = os.path.expanduser("~ubuntu/bin/gh")
+    return wrapper if os.access(wrapper, os.X_OK) else "gh"
+
+
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
          profile_home: str | None = None):
-    command = ["gh", "api", endpoint, "--hostname", "github.com"]
+    command = [_gh_bin(), "api", endpoint, "--hostname", "github.com"]
     if query is not None:
         command += ["-f", "query=" + query]
     if paginate:

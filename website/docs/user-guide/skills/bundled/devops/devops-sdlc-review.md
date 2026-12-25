@@ -103,6 +103,22 @@ Determine the current round from the history the task record already gives you: 
 
 The baseline duties in the Procedure section still apply on every round; the lens sets which inspection you lead with and weight most heavily.
 
+### Structured findings (delta-only review after round 1)
+
+Every verdict — approve or request-changes — records its findings as structured JSON in the `kanban_complete`/`kanban_request_changes` metadata, not only as comment prose:
+
+```json
+{
+  "findings": [
+    {"id": "F1", "severity": "MAJOR", "file": "app/core/handler.py", "line": 42, "status": "open"},
+    {"id": "F2", "severity": "MINOR", "file": "tests/test_handler.py", "line": 10, "status": "open"}
+  ],
+  "reviewed_sha": "<the commit SHA you actually reviewed>"
+}
+```
+
+`severity` is one of `NIT`, `MINOR`, `MAJOR`, `CRITICAL`, `BLOCKER`. On round 1 you review the whole PR and emit this list fresh. From round 2 on, the dispatcher posts a comment on the card containing the diff since your prior `reviewed_sha` plus your prior findings' `status` — review ONLY that delta, not the whole PR again: mark each prior finding `addressed` or `open`, and append any new one you find in the delta. Only a `MAJOR`-or-higher open finding blocks approval; `MINOR`/`NIT` findings are advisory — state explicitly in your verdict comment that they do not block ("advisory, not blocking").
+
 ### Lens variation for ad-hoc review fan-outs
 
 The same principle applies outside the Kanban review lane. When spawning multiple parallel reviewers via `delegate_task`, give each reviewer a different lens — one diff-only brief, one full-context brief, one checkout-and-run brief — rather than identical briefs. Identical briefs produce correlated verdicts and duplicate findings; varied briefs cover more defect classes for the same review spend.
@@ -158,7 +174,7 @@ kanban_complete(
 )
 ```
 
-Include the exact checks that passed and any bounded caveat that does not block acceptance.
+Include the exact checks that passed and any bounded caveat that does not block acceptance. Always include `head_sha` (the PR's head commit SHA you reviewed) in `metadata` — the dispatcher uses it to recognize when a later review spawn would be reviewing an unchanged head and skip the redundant run.
 
 #### Request changes
 

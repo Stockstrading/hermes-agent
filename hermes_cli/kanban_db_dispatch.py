@@ -20,15 +20,16 @@ from dataclasses import field
 from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_db_respawn_guard import (
-    RESPAWN_GUARD_PR_URL_RE,
     RESPAWN_GUARD_PR_WINDOW,
+    comment_names_new_pr,
+    note_skipped_nonspawnable,
+    describe_suppression,
     respawn_guard_event_due,
 )
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -98,6 +99,11 @@ class DispatchResult:
 
     reclaimed: int = 0
     promoted: int = 0
+    scheduled_promoted: int = 0
+    """``scheduled`` cards whose ``resume_at`` timer came due this tick and
+    were promoted to ``ready`` by :func:`recompute_scheduled` (the quota/429
+    backoff path) — distinct from ``promoted`` (``recompute_ready``'s
+    parent-dependency sweep)."""
     reconciled_orphans: list[str] = field(default_factory=list)
     """``running`` cards requeued by :func:`reconcile_orphaned_running` (broken
     claim bookkeeping, dead/gone worker)."""
@@ -145,35 +151,6 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for _task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1566,7 +1543,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, title, body FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -1636,9 +1613,13 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
+    # Only a PR the card does NOT already name counts as "a prior worker opened a PR" (a
+    # review/fix card re-posting its own subject PR re-armed the window forever).
+    _names_new_pr = comment_names_new_pr(row["title"], row["body"])
+
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+                if _names_new_pr(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
@@ -2042,6 +2023,13 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _resolve_claimed_workspace(claimed, board):
+    """Return ``(workspace, branch_name_or_None)``; only worktree tasks resolve a branch."""
+    if claimed.workspace_kind == "worktree":
+        return _kbw._resolve_worktree_workspace(claimed, board=board)
+    return _kbw.resolve_workspace(claimed, board=board), None
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2075,13 +2063,7 @@ def _dispatch_lane_task(
         # else happened on the card since (reassign, comment) — not one row per tick forever,
         # and not one row per foreign home per tick on a shared board (#101015).
         if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+            note_skipped_nonspawnable(conn, task_id, assignee)
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2090,22 +2072,25 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
+    cost_reason = _review_cost_gate(conn, task_id, assignee, dry_run=dry_run)
+    if cost_reason is not None:
+        result.respawn_guarded.append((task_id, cost_reason))
+        return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         # Persist only when new information (see ``respawn_guard_event_due``); the spawn is still skipped every tick.
         if not dry_run:
             with _kb.write_txn(conn):
                 if respawn_guard_event_due(conn, task_id, guard_reason, now=int(time.time())):
                     _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
+
+    # Review-lane dedupe: check_respawn_guard never guards the review lane, so this is the
+    # dedicated "nothing changed since the last verdict" check (no DB write on dry_run).
+    if replay_review_if_unchanged(conn, task_id, assignee, lane=lane, dry_run=dry_run):
+        return False  # resolved without a worker; a lost race falls through to the normal claim
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
@@ -2122,11 +2107,7 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
-        resolved_branch_name = None
-        if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
-        else:
-            workspace = _kbw.resolve_workspace(claimed, board=board)
+        workspace, resolved_branch_name = _resolve_claimed_workspace(claimed, board)
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
@@ -2142,6 +2123,7 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
+        apply_review_lane_rules(conn, claimed, assignee)  # Rules 3 (delta handoff) and 5 (low-risk fallback)
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
@@ -2224,6 +2206,10 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
+    # Quota/429 backoff timer sweep — runs BEFORE recompute_ready /
+    # ready_rows so a card whose resume_at just came due is spawnable in
+    # this same tick, not one tick later.
+    result.scheduled_promoted = _kb.recompute_scheduled(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
@@ -2311,6 +2297,10 @@ def _any_spawnable_review(
     assignee already at the per-profile cap, or respawn-guarded — cannot
     consume the reservation, so it must not withhold capacity from an
     otherwise ready task (one such row would pin ``ready_budget`` to 0).
+
+    A row it would instead DEDUPE (replay a prior verdict) counts as spawnable: it
+    resolves in the same tick, and skipping it could leave a decided verdict
+    unreplayed behind a sustained ready backlog.
     """
     if not review_rows:
         return False
@@ -2957,4 +2947,10 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
+# Review gate lives in its own sibling (file-size ratchet).
+from hermes_cli.kanban_db_review_gate import (
+    _review_cost_gate,
+    apply_review_lane_rules,
+    replay_review_if_unchanged,
+)
 from hermes_cli.kanban_db_run_outcomes import _SUPERSEDING_RUN_OUTCOMES, _error_fingerprint
