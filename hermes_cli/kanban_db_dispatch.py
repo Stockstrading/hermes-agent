@@ -20,15 +20,15 @@ from dataclasses import field
 from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_db_respawn_guard import (
-    RESPAWN_GUARD_PR_URL_RE,
     RESPAWN_GUARD_PR_WINDOW,
+    comment_names_new_pr,
+    describe_suppression,  # noqa: F401  (re-export: gateway watcher + kanban_ops)
     respawn_guard_event_due,
 )
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -80,53 +80,6 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # wall, burning a worker slot every tick for hours. Overridable via
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
-
-_RESPAWN_GUARD_PR_URL_PARTS_RE = re.compile(
-    r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", re.IGNORECASE)
-_RESPAWN_GUARD_PR_SHORTHAND_RE = re.compile(r"\bPR\s*#?\s*(\d+)", re.IGNORECASE)
-
-
-def _pr_refs(text: Optional[str]) -> set[str]:
-    """Return the PR references in ``text`` as a comparable set.
-
-    A full URL yields BOTH ``owner/repo#n`` (lowercased) and the bare ``#n``; a
-    shorthand ``PR #n`` / ``PR n`` / ``PR#n`` yields ``#n``. Empty/None text
-    yields an empty set.
-
-    Bare numbers are compared too on purpose: a card titled "review PR #50" and
-    a worker comment linking ``.../pull/50`` are the SAME PR, and treating them
-    as two different PRs makes the respawn guard starve the card forever (see
-    step 4 of :func:`check_respawn_guard`). The repo-qualified form is kept as
-    well so two different repos' ``#50`` can still be told apart when both
-    sides spell the URL out.
-    """
-    if not text:
-        return set()
-    refs: set[str] = set()
-    for repo, num in _RESPAWN_GUARD_PR_URL_PARTS_RE.findall(text):
-        refs.add(f"{repo.lower()}#{num}")
-        refs.add(f"#{num}")
-    for num in _RESPAWN_GUARD_PR_SHORTHAND_RE.findall(text):
-        refs.add(f"#{num}")
-    return refs
-
-def _pr_url_refs(text: Optional[str]) -> set[str]:
-    """``_pr_refs`` restricted to refs spelled as a full PR URL.
-
-    Used on the COMMENT side of the respawn guard: the bare ``PR #n`` shorthand
-    that ``_pr_refs`` accepts is right for reading what a card is about, but on
-    a comment it makes any passing mention of another PR ("same bug as PR #107")
-    look like a brand-new PR and re-arm the 24h window.
-    """
-    if not text:
-        return set()
-    refs: set[str] = set()
-    for repo, num in _RESPAWN_GUARD_PR_URL_PARTS_RE.findall(text):
-        refs.add(f"{repo.lower()}#{num}")
-        refs.add(f"#{num}")
-    return refs
-
-
 
 @dataclass
 class DispatchResult:
@@ -197,35 +150,6 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for _task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1595,8 +1519,6 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-
-
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
 ) -> Optional[str]:
@@ -1690,21 +1612,9 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    # Only a PR the card does NOT already name counts as "a prior worker
-    # opened a PR". A review/fix card whose whole subject IS an existing PR
-    # re-posts that same link in discussion, and the 24h window re-armed on
-    # every such comment -- a livelock, not a wait (2026-09-16: ~3,700
-    # respawn_guarded events in 6h across 11 starved cards). A repo-qualified
-    # ref whose bare "#50" the card already names is the same PR: a title
-    # saying "review PR #50" cannot spell the repo out. (local patch, ported to v0.22.2)
-    known = _pr_refs(
-        f"{_kb._lossy_text(row['title']) or ''}\n{_kb._lossy_text(row['body']) or ''}"
-    )
-
-    def _names_new_pr(body: str) -> bool:
-        if not RESPAWN_GUARD_PR_URL_RE.search(body):
-            return False
-        return any(f"#{r.rsplit('#', 1)[-1]}" not in known for r in _pr_url_refs(body) - known)
+    # Only a PR the card does NOT already name counts as "a prior worker opened a PR" (a
+    # review/fix card re-posting its own subject PR re-armed the window forever).
+    _names_new_pr = comment_names_new_pr(row["title"], row["body"])
 
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
@@ -2186,17 +2096,8 @@ def _dispatch_lane_task(
     # is the dedicated check for "nothing has changed since the last reviewer
     # verdict" (#review_dedupe). Only a real check — no DB write — so dry_run can
     # safely skip the spawn attribution below without the replay side effects.
-    if lane == "review" and not dry_run:
-        unchanged, prior_verdict = _review_head_unchanged(conn, task_id, assignee)
-        if unchanged and prior_verdict is not None:
-            head_sha = (prior_verdict.get("metadata") or {}).get("head_sha")
-            if _replay_review_dedupe_verdict(conn, task_id, assignee, prior_verdict, head_sha):
-                # Resolved without spawning a worker -- the task left ``review``
-                # (approved -> done, or changes_requested -> back to the implementer),
-                # so it is never stuck waiting for a tick that will never come.
-                return False
-            # State changed out from under us (e.g. raced with a real claim) --
-            # fall through and let the normal claim/spawn path below handle it.
+    if replay_review_if_unchanged(conn, task_id, assignee, lane=lane, dry_run=dry_run):
+        return False  # resolved without a worker; a lost race falls through to the normal claim
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
@@ -2233,18 +2134,7 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
-        # Rule 3: round >= 2 gets a delta-only handoff (diff since the prior
-        # verdict's SHA + prior findings open/addressed), never a full re-review.
-        delta_context = build_round_delta_context(conn, claimed.id, assignee)
-        if delta_context is not None:
-            _kb.add_comment(conn, claimed.id, "dispatcher", delta_context)
-        # Rule 5: only a low-risk (docs/tests/CI-only, small) PR, and only when the
-        # required gate model is confirmed unavailable, may run on a fallback model.
-        # Capital-sensitive PRs never fall back (_is_low_risk_review enforces it).
-        if not claimed.model_override:
-            fallback = _maybe_review_fallback_model(conn, claimed, assignee)
-            if fallback is not None:
-                claimed.model_override, claimed.provider_override = fallback
+        apply_review_lane_rules(conn, claimed, assignee)  # Rules 3 (delta handoff) and 5 (low-risk fallback)
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
@@ -2419,17 +2309,9 @@ def _any_spawnable_review(
     consume the reservation, so it must not withhold capacity from an
     otherwise ready task (one such row would pin ``ready_budget`` to 0).
 
-    A row that :func:`_dispatch_lane_task` would instead DEDUPE (replay a
-    prior verdict — see :func:`_review_head_unchanged`) is treated as
-    spawnable here, not skipped: ``_dispatch_lane_task`` resolves it in the
-    SAME tick it is reached (no claim/worker involved), so reserving its
-    slot costs at most one wasted ready-lane slot for one tick, while NOT
-    reserving it risks the opposite — a sustained ready backlog consuming
-    the full ``spawn_budget`` before the review loop runs, so the dedupe row
-    never reaches ``_dispatch_lane_task`` this tick (the loop breaks on
-    ``spawned >= spawn_budget`` BEFORE calling it) and the already-decided
-    verdict sits unreplayed for another tick. Treating it as spawnable keeps
-    the review lane always making progress, which is the safer default.
+    A row it would instead DEDUPE (replay a prior verdict) counts as spawnable: it
+    resolves in the same tick, and skipping it could leave a decided verdict
+    unreplayed behind a sustained ready backlog.
     """
     if not review_rows:
         return False
@@ -3076,47 +2958,10 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_workspace as _kbw
-# Review gate lives in its own sibling (file-size ratchet); re-exported here.
-from hermes_cli.kanban_db_review_gate import (  # noqa: E402,F401
-    _BARE_PR_REF_RE,
-    _BLOCKING_SEVERITIES,
-    _CAPITAL_DENY_SUBSTRINGS,
-    _CAPITAL_MARKER_RE,
-    _CAPITAL_REPOS,
-    _CAPITAL_REVIEW_MODEL,
-    _LOW_RISK_PATH_RE,
-    _REVIEW_CAP_MARKER,
-    _REVIEW_DEDUPE_PR_URL_RE,
-    _REVIEW_GATE_PROFILES,
-    _REVIEW_LOOKBACK_SECONDS,
-    _REVIEW_MIN_RUN_SECONDS,
-    _REVIEW_PR_TITLE_RE,
-    _REVIEW_PR_URL_RE,
-    _REVIEW_ROUND_CAP,
-    _REVIEW_ROUND_CAP_BY_PR,
-    _SMALL_PR_LINES,
-    _block_review_for_owner,
-    _body_repo_pr_keys,
-    _card_matches_pr,
-    _card_pr_keys,
-    _findings_from_metadata,
-    _is_capital_review,
-    _is_low_risk_review,
-    _lane_entry_time,
-    _match_card_pr_keys,
-    _maybe_review_fallback_model,
-    _norm_repo,
-    _replay_review_dedupe_verdict,
-    _required_gate_unavailable,
-    _resolve_card_pr_keys,
+# Review gate lives in its own sibling (file-size ratchet).
+from hermes_cli.kanban_db_review_gate import (  # noqa: E402
     _review_cost_gate,
-    _review_fallback_model,
-    _review_head_unchanged,
-    _review_verdict_runs,
-    _task_pr_contract,
-    _unconsumed_text,
-    build_round_delta_context,
-    review_dedupe_enabled,
-    should_block_on_findings,
+    apply_review_lane_rules,
+    replay_review_if_unchanged,
 )
 from hermes_cli.kanban_db_run_outcomes import _SUPERSEDING_RUN_OUTCOMES, _error_fingerprint

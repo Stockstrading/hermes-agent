@@ -3234,7 +3234,7 @@ def _resolve_block_recurrence_limit() -> int:
         raw = cfg_get(load_config_readonly(), "kanban", "block_recurrence_limit", default=BLOCK_RECURRENCE_LIMIT)
         limit = int(raw)
         return limit if limit >= 1 else BLOCK_RECURRENCE_LIMIT
-    except Exception:
+    except Exception:  # health: allow BLE001 -- guards a circuit breaker: any config read/parse failure keeps the hardcoded default, never disables it
         return BLOCK_RECURRENCE_LIMIT
 
 

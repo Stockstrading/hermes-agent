@@ -271,7 +271,7 @@ def _preserve_pr_refs(old_title: Optional[str], old_body: Optional[str],
     The dispatcher's per-PR review round cap keys on ``repo#n`` from the title (or a
     PR URL in the body). An LLM rewrite to "Review PR #329: ..." silently removed the
     card from the cap on 2026-10-18, so the original reference is re-attached here."""
-    from hermes_cli.kanban_db_dispatch import _REVIEW_PR_TITLE_RE, _card_pr_keys, _norm_repo
+    from hermes_cli.kanban_db_review_gate import _REVIEW_PR_TITLE_RE, _card_pr_keys, _norm_repo
     title = new_title if new_title is not None else old_title
     body = new_body if new_body is not None else old_body
     old_keys = _card_pr_keys(old_title, old_body)
@@ -364,7 +364,7 @@ def specify_task(
             try:
                 from hermes_cli.config import load_config_readonly
                 cfg = load_config_readonly()
-            except Exception:
+            except Exception:  # health: allow BLE001 -- log-only routing guard: an unreadable config must not fail specify
                 cfg = {}
             kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
             default_assignee = (kanban_cfg.get("default_assignee") or "").strip() or "the default profile"

@@ -381,8 +381,8 @@ def _review_cost_gate(conn: sqlite3.Connection, task_id: str, assignee: str, *, 
                 "card to allow ONE more round, or decide merge/close with the residual findings.",
             )
         return "review_round_cap"
-    except Exception as exc:  # pragma: no cover - cost gate must never stop the dispatcher
-        _kb._log.warning("review cost gate skipped for %s: %s", task_id, exc)
+    except Exception:  # health: allow BLE001 -- the cost gate must never stop the dispatcher; traceback logged, fails open to a normal spawn
+        _kb._log.warning("review cost gate skipped for %s", task_id, exc_info=True)
         return None
 # --- end review cost gate -----------------------------------------------------
 
@@ -509,7 +509,7 @@ def _review_fallback_model() -> Optional[tuple]:
         from hermes_cli.config_effective import load_user_config_effective
         cfg = (load_user_config_effective(fail_closed=True) or {}).get("auxiliary", {})
         fallback = cfg.get("review_fallback") or {}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail closed: an unreadable config means NO fallback model, never a guessed one
         return None
     model = (fallback.get("model") or "").strip()
     if not model:
@@ -556,7 +556,7 @@ def review_dedupe_enabled() -> bool:
     try:
         from hermes_cli.config import load_config
         return bool((load_config() or {}).get("kanban", {}).get("review_dedupe", True))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unreadable config keeps the pre-existing behaviour (dedupe on = fewer paid re-reviews)
         return True
 
 
@@ -760,6 +760,44 @@ def _replay_review_dedupe_verdict(
         return True
 
     return False
+
+
+
+def replay_review_if_unchanged(
+    conn: sqlite3.Connection, task_id: str, assignee: str, *, lane: str, dry_run: bool,
+) -> bool:
+    """Replay the prior reviewer verdict when the PR head and findings are unchanged.
+
+    True when the task was resolved without a worker (approved -> done, or
+    changes_requested -> back to the implementer), so the caller must not spawn.
+    False when nothing is replayable or the state changed under us (raced with a
+    real claim): the caller falls through to the normal claim/spawn path.
+    """
+    if lane != "review" or dry_run:
+        return False
+    unchanged, prior_verdict = _review_head_unchanged(conn, task_id, assignee)
+    if not unchanged or prior_verdict is None:
+        return False
+    head_sha = (prior_verdict.get("metadata") or {}).get("head_sha")
+    return _replay_review_dedupe_verdict(conn, task_id, assignee, prior_verdict, head_sha)
+
+
+def apply_review_lane_rules(conn: sqlite3.Connection, claimed, assignee: str) -> None:
+    """Rule 3 delta handoff + Rule 5 low-risk fallback model for a claimed review task.
+
+    Rule 3: round >= 2 gets a delta-only handoff (diff since the prior verdict's SHA +
+    prior findings open/addressed), never a full re-review. Rule 5: only a low-risk
+    (docs/tests/CI-only, small) PR, and only when the required gate model is confirmed
+    unavailable, may run on a fallback model; capital-sensitive PRs never fall back
+    (``_is_low_risk_review`` enforces it).
+    """
+    delta_context = build_round_delta_context(conn, claimed.id, assignee)
+    if delta_context is not None:
+        _kb.add_comment(conn, claimed.id, "dispatcher", delta_context)
+    if not claimed.model_override:
+        fallback = _maybe_review_fallback_model(conn, claimed, assignee)
+        if fallback is not None:
+            claimed.model_override, claimed.provider_override = fallback
 
 
 from hermes_cli import kanban_db as _kb  # noqa: E402  (import-cycle breaking)
