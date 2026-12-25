@@ -2023,6 +2023,13 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _resolve_claimed_workspace(claimed, board):
+    """Return ``(workspace, branch_name_or_None)``; only worktree tasks resolve a branch."""
+    if claimed.workspace_kind == "worktree":
+        return _kbw._resolve_worktree_workspace(claimed, board=board)
+    return _kbw.resolve_workspace(claimed, board=board), None
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2073,12 +2080,6 @@ def _dispatch_lane_task(
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         # Persist only when new information (see ``respawn_guard_event_due``); the spawn is still skipped every tick.
         if not dry_run:
             with _kb.write_txn(conn):
@@ -2106,11 +2107,7 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
-        resolved_branch_name = None
-        if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
-        else:
-            workspace = _kbw.resolve_workspace(claimed, board=board)
+        workspace, resolved_branch_name = _resolve_claimed_workspace(claimed, board)
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
