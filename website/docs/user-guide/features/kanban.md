@@ -420,15 +420,20 @@ when the dependency gate clears. `unblock` never routes directly to `triage`.
 
 If you unblock a task and it later shows up in **`triage`**, the unblock is not
 what put it there. A subsequent *re-block for the same reason* did: after a task
-is blocked → unblocked → re-blocked for the same cause `BLOCK_RECURRENCE_LIMIT`
-times (default `2`), the unblock-loop breaker stops sending it back to `blocked`
-— where a cron would just keep unblocking it — and routes it to `triage` for
+is blocked → unblocked → re-blocked for the same cause
+`kanban.block_recurrence_limit` times (default `2`), the unblock-loop breaker
+stops sending it back to `blocked` — where a cron would just keep unblocking it — and routes it to `triage` for
 orchestration attention. This is a deterministic DB guard, not an LLM judgment call, and
 a task's body text cannot opt out of it: the recurrence counter deliberately
 survives each unblock (it resets only on a successful `complete`). To keep an
 unblocked task in the work pool, resolve *why it keeps re-blocking* (unfinished
 parent, missing input, unmet capability) before unblocking, or raise
-`BLOCK_RECURRENCE_LIMIT` if the loop is expected.
+`kanban.block_recurrence_limit` in `config.yaml` if the loop is expected. A
+missing, unparsable or below-`1` value falls back to the default `2`, so a
+bad config value can never switch the breaker off. An escalated card that was
+dragged to `todo` or `blocked` is never promoted by the dispatcher and
+the human `hermes kanban unblock` escalation clear only acts on `triage`; the only way out for such a
+row is to archive it.
 :::
 
 ## Enabling tools for a chat profile

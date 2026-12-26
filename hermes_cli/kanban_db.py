@@ -1424,6 +1424,46 @@ def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
 # a kind here when its ONLY repo-wide producer is itself a deliberate resolution.
 _BLOCK_LOOP_RESOLUTION_KINDS = ("specified", "decomposed", "unblocked", "archived")
 
+
+def block_loop_unresolved_clause(alias: str = "tasks") -> tuple[str, tuple]:
+    """SQL boolean expression (+ its bind params) that is true when ``<alias>.id``
+    carries a ``block_loop_detected`` escalation with no resolving event after it.
+
+    Shared by ``list_tasks(exclude_block_loop=True)`` (bulk enumeration) and the
+    CAS in ``specify_triage_task``/``decompose_triage_task`` (single-task gate,
+    evaluated inside the SAME write transaction as the promotion) so a card
+    enumerated as eligible minutes ago can never be promoted after a
+    ``block_loop_detected`` lands in between (#PR12 release-gate MAJOR 2):
+    the guard and the mutation share one CAS instead of a stale id list.
+    """
+    placeholders = ", ".join("?" for _ in _BLOCK_LOOP_RESOLUTION_KINDS)
+    sql = (
+        "EXISTS ("
+        "SELECT 1 FROM task_events e"
+        f" WHERE e.task_id = {alias}.id"
+        "   AND e.kind = 'block_loop_detected'"
+        "   AND NOT EXISTS ("
+        "     SELECT 1 FROM task_events e2"
+        "      WHERE e2.task_id = e.task_id"
+        "        AND e2.id > e.id"
+        f"        AND e2.kind IN ({placeholders})"
+        "   )"
+        ")"
+    )
+    return sql, _BLOCK_LOOP_RESOLUTION_KINDS
+
+
+def task_has_unresolved_block_loop(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Single-id twin of ``list_tasks(exclude_block_loop=True)``'s predicate, for a
+    call site that already holds one task (``_load_triage_task``) and wants to
+    refuse before even starting the (slow) auxiliary LLM call."""
+    clause, clause_params = block_loop_unresolved_clause("tasks")
+    row = conn.execute(
+        f"SELECT 1 FROM tasks WHERE id = ? AND ({clause})",
+        (task_id, *clause_params),
+    ).fetchone()
+    return row is not None
+
 # Canonical sort-order mappings for ``hermes kanban list --sort``.
 # Each value is a raw SQL fragment appended after ``ORDER BY``.
 VALID_SORT_ORDERS: dict[str, str] = {
@@ -1450,11 +1490,13 @@ def list_tasks(
     event with no *resolving* event after it -- a human-gated escalation that a
     sweep (auto-decompose, auto-specify) must never re-touch. "Resolving" is an
     explicit allowlist (``_BLOCK_LOOP_RESOLUTION_KINDS``: the triage sweep actually
-    promoting the card, a manual status move, or an explicit unblock) -- deliberately
-    NOT "whatever event happens to land next", so a plain ``commented`` row (e.g.
-    from ``add_comment``) can never silently clear a still-unresolved escalation.
-    A card unblocked and later re-escalated for an unrelated reason (a fresh
-    ``block_loop_detected`` with no resolving event after it) is excluded again."""
+    promoting the card, or an explicit unblock/archive) -- deliberately NOT
+    "whatever event happens to land next" and NOT a manual status move (see the
+    comment above ``_BLOCK_LOOP_RESOLUTION_KINDS`` for why ``status`` is excluded),
+    so a plain ``commented`` row (e.g. from ``add_comment``) can never silently
+    clear a still-unresolved escalation. A card unblocked and later re-escalated
+    for an unrelated reason (a fresh ``block_loop_detected`` with no resolving
+    event after it) is excluded again."""
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"status must be one of {sorted(VALID_STATUSES)}")
     query = "SELECT * FROM tasks WHERE 1=1"
@@ -1470,22 +1512,9 @@ def list_tasks(
     if not include_archived and status != "archived":
         query += " AND status != 'archived'"
     if exclude_block_loop:
-        resolution_placeholders = \
-            ", ".join("?" for _ in _BLOCK_LOOP_RESOLUTION_KINDS)
-        query += (
-            " AND NOT EXISTS ("
-            "   SELECT 1 FROM task_events e"
-            "   WHERE e.task_id = tasks.id"
-            "     AND e.kind = 'block_loop_detected'"
-            "     AND NOT EXISTS ("
-            "       SELECT 1 FROM task_events e2"
-            "       WHERE e2.task_id = tasks.id"
-            "         AND e2.id > e.id"
-            f"         AND e2.kind IN ({resolution_placeholders})"
-            "     )"
-            " )"
-        )
-        params.extend(_BLOCK_LOOP_RESOLUTION_KINDS)
+        clause, clause_params = block_loop_unresolved_clause("tasks")
+        query += f" AND NOT ({clause})"
+        params.extend(clause_params)
     if order_by is not None:
         order_by = order_by.strip().lower()
         if order_by not in VALID_SORT_ORDERS:
@@ -2080,14 +2109,20 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
+
+    A row with an unresolved ``block_loop_detected`` escalation is never promoted, however
+    it left triage (PR12 round 8: a dashboard drag to ``todo`` used to make it dispatchable
+    on the next sweep with no resolving event). Only ``unblock_task`` resolves it.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     promoted = 0
+    escalated, escalated_params = block_loop_unresolved_clause("tasks")
     with write_txn(conn):
         todo_rows = conn.execute(
             "SELECT id, status, consecutive_failures, max_retries "
-            "FROM tasks WHERE status IN ('todo', 'blocked')"
+            f"FROM tasks WHERE status IN ('todo', 'blocked') AND NOT ({escalated})",
+            escalated_params,
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
@@ -3619,11 +3654,69 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *,
+    clear_escalation: bool = False, confirmed_by: Optional[str] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    when that is where it left off), closing any leaked run first.
+
+    A third case (PR12 release-gate MAJOR 2): a ``triage`` row carrying an
+    unresolved ``block_loop_detected`` escalation. Before this, that escalation
+    had NO forward move at all -- ``specify_triage_task``/``decompose_triage_task``
+    refuse it on purpose (the fail-closed CAS), and this function itself used to
+    refuse it too (only ``blocked``/``scheduled`` in the ``WHERE``), leaving
+    ``archive`` as the only way to clear a human-gated escalation.
+
+    ``clear_escalation`` is the authority gate for that third case, ``confirmed_by``
+    is the PROVENANCE gate (round-7 finding: ``clear_escalation=True`` alone gated
+    the call CHANNEL -- "not a dispatcher-spawned worker" -- not the caller; a plain
+    subprocess with no ``HERMES_KANBAN_TASK`` and no ``kanban`` toolset at all, an
+    unattended cron heartbeat, or a CEO/default session could all still set it).
+    ``confirmed_by`` must be a non-empty provenance string a model or bare script
+    cannot mint on its own -- one of:
+
+    - the CLI path (``hermes_cli/kanban.py::_cmd_unblock``), which refuses outright
+      unless both stdin/stdout are a real, live TTY and then requires the human to
+      type ``yes`` at an interactive prompt right now, in this process, passing
+      ``confirmed_by=f"cli-tty:{author}"``. It is the ONLY resolving surface: the
+      dashboard refuses every move off an escalated triage card instead (round 8:
+      its session token is served to an unauthenticated ``GET /`` on the default
+      loopback bind, so a dashboard request proves no human is present).
+
+    The model-facing ``kanban_unblock`` MCP tool (``tools/kanban_tools.py``) calls
+    this with the default ``clear_escalation=False`` and so still refuses an
+    escalated triage card outright -- its schema has no such parameter for a model
+    to set. With both ``clear_escalation=True`` and a non-empty ``confirmed_by``
+    this records a resolving ``unblocked`` event (one of
+    ``_BLOCK_LOOP_RESOLUTION_KINDS``) carrying ``confirmed_by`` in its payload, and
+    leaves status/claim/run fields alone -- no dangling-run reclaim (nothing was
+    running), no status change (the card stays in triage, now eligible for
+    ``specify``/``decompose`` again).
+    """
     now = int(time.time())
     with write_txn(conn):
+        if _task_status(conn, task_id) == "triage":
+            if not clear_escalation:
+                return False
+            if not confirmed_by:
+                # Fail-closed: clear_escalation alone is not provenance. Every
+                # non-worker call site this function cannot distinguish from a bare
+                # subprocess must supply its own proof a human is actually present.
+                return False
+            if not task_has_unresolved_block_loop(conn, task_id):
+                return False
+            cur = conn.execute(
+                "UPDATE tasks SET consecutive_failures = 0, last_failure_error = NULL "
+                "WHERE id = ? AND status = 'triage'", (task_id,),
+            )
+            if cur.rowcount != 1:
+                return False
+            _append_event(
+                conn, task_id, "unblocked",
+                {"escalation_resolved": True, "confirmed_by": confirmed_by},
+            )
+            return True
         # The newest lifecycle event (``blocked`` or ``scheduled``) carries the
         # lane the task left, so one lookup covers both source statuses.
         resume_status = _resume_status_from_events(conn, task_id)
@@ -3797,8 +3890,12 @@ def specify_triage_task(
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
-    txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
-    gating still applies; the audit comment is written only when a field changed.
+    txn; False when not in triage OR has an unresolved ``block_loop_detected``
+    escalation (the CAS predicate is evaluated here, atomically with the
+    mutation -- a stale enumeration from ``list_tasks(exclude_block_loop=True)``
+    can never win a race against an escalation that lands in between, #PR12
+    release-gate MAJOR 2). Lands in ``todo`` (not ``ready``) so parent gating
+    still applies; the audit comment is written only when a field changed.
     """
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
@@ -3826,9 +3923,11 @@ def specify_triage_task(
             params.append(assignee)
             changed_fields.append("assignee")
         params.append(task_id)
+        clause, clause_params = block_loop_unresolved_clause("tasks")
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'", tuple(params),
+            f"WHERE id = ? AND status = 'triage' AND NOT ({clause})",
+            tuple(params) + tuple(clause_params),
         )
         if cur.rowcount != 1:
             return False
