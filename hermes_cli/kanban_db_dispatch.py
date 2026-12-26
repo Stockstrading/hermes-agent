@@ -1,3 +1,8 @@
+# health: allow FILE_LINES -- card t_9192da49: recompute_scheduled wiring (DispatchResult.scheduled_promoted)
+# (a few lines); already over target on main, a
+# facade/sibling split is out of scope for this small fix (the file's helpers, e.g. _pid_alive/
+# reap_worker_zombies, are imported across gateway/, tools/ and 30+ test modules, so a safe split needs its
+# own PR to update every caller, not this narrow one).
 """Dispatcher: crash/stale/orphan detection, failure accounting and the respawn circuit breaker, memory-aware concurrency caps, the one-shot ``dispatch_once`` pass, worker spawning (``_default_spawn``), worker-log rotation and the long-lived ``run_daemon`` loop.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
@@ -98,6 +103,11 @@ class DispatchResult:
 
     reclaimed: int = 0
     promoted: int = 0
+    scheduled_promoted: int = 0
+    """``scheduled`` cards whose ``resume_at`` wake timer had arrived, promoted
+    back to the lane they left (``review`` or ``ready``) this tick by
+    :func:`hermes_cli.kanban_db.recompute_scheduled`
+    — the sibling of ``promoted`` for the ``kanban_schedule`` timer path."""
     reconciled_orphans: list[str] = field(default_factory=list)
     """``running`` cards requeued by :func:`reconcile_orphaned_running` (broken
     claim bookkeeping, dead/gone worker)."""
@@ -2225,6 +2235,7 @@ def _run_reclaim_phase(
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    result.scheduled_promoted = _kb.recompute_scheduled(conn)
 
 
 def _tick_spawn_budget(
