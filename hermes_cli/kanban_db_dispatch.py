@@ -2748,12 +2748,12 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
                 "the claimed task has no current run id"
             )
         return command
-
+    from hermes_cli.kanban_worker_scope import scope_kwargs
     return restart_safe_gateway_child_argv(
         command,
         unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
         require_restart_safe_scope=True,
-        outlives_parent=True,
+        outlives_parent=True, **scope_kwargs(),
     ).argv
 
 
