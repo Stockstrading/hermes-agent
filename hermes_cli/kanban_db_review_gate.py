@@ -805,6 +805,35 @@ def _task_pr_contract(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     return None
 
 
+_APPROVE_VERDICTS = frozenset({"approve", "approved"})
+_VERDICT_METADATA_KEYS = ("verdict", "review_outcome")
+
+
+def _metadata_is_approval(metadata: dict) -> bool:
+    """True only when the run's own metadata says it APPROVED.
+
+    ``task_runs.outcome = 'completed'`` is not an approval: a reviewer that ends
+    with ``kanban_complete`` and a REQUEST CHANGES summary is ``completed`` too
+    (live reviews board, 30 days, reviewer + release-reviewer: 3774 completed
+    runs, 1819 of them carry a request-changes label, 671 carry no verdict label
+    at all). So the verdict label must say approve.
+    ``verdict`` and ``review_outcome`` (the key the sdlc-review skill's approve
+    example sets) are both read; every label present must normalise
+    (case, ``-``/space to ``_``) into ``approve``/``approved``, and at least one
+    must be present. A missing label, an unknown one (``approve (already
+    posted)``) or two labels that disagree is not an approval.
+    """
+    labels = [metadata[k] for k in _VERDICT_METADATA_KEYS if k in metadata]
+    if not labels:
+        return False
+    for label in labels:
+        if not isinstance(label, str):
+            return False
+        if re.sub(r"[\s-]+", "_", label.strip().lower()) not in _APPROVE_VERDICTS:
+            return False
+    return True
+
+
 def _review_head_unchanged(
     conn: sqlite3.Connection, task_id: str, reviewer_profile: str,
 ) -> tuple[bool, Optional[dict]]:
@@ -824,7 +853,9 @@ def _review_head_unchanged(
     re-approved.
 
     Every ambiguity spawns a real reviewer: dedupe disabled, no verdict, newest
-    verdict not an approval, no 40-hex ``head_sha`` in its metadata, a task
+    verdict not an approval (an outcome other than ``completed``, or a
+    ``completed`` run whose metadata ``verdict`` is not approve/approved, see
+    :func:`_metadata_is_approval`), no 40-hex ``head_sha`` in its metadata, a task
     comment newer than the verdict (a possible new finding; an unreadable stamp
     counts as newer), no PR URL on the card, or an acceptance receipt that is
     not ``ok`` or is for another head. The cheap DB checks run before the one
@@ -841,6 +872,8 @@ def _review_head_unchanged(
     if prior is None or prior["outcome"] != "completed":
         return False, None
     prior_metadata = _kb._json_dict(prior["metadata"])
+    if not _metadata_is_approval(prior_metadata):
+        return False, None
     prior_head_sha = prior_metadata.get("head_sha")
     if not isinstance(prior_head_sha, str) or not _SHA_RE.fullmatch(prior_head_sha):
         return False, None
