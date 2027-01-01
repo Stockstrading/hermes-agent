@@ -681,7 +681,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 
 # --- Import ---
 
-def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
+def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str], output=None) -> list[str]:
     """Return ``"<member>: <error>"`` for every member whose data does not decompress or
     fails its CRC, streaming each one in 1 MiB chunks so a multi-GB ``state.db`` is never
     held in memory.
@@ -693,7 +693,7 @@ def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
     first bad member.
     """
     bad: list[str] = []
-    for member in members:
+    for member in output.track(members, "check") if output else members:
         try:
             with zf.open(member) as src:
                 while src.read(1 << 20):  # CRC is checked when the stream hits EOF
@@ -731,14 +731,18 @@ def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
 
 def run_import(args) -> Optional[int]:
     """Restore a Hermes backup; return 1 on damaged archives or incomplete restores."""
+    from hermes_cli.backup_import_output import ImportOutput, print_import_summary
+    output = ImportOutput(getattr(args, "progress_only", False))
+    print = output.verbose
+    output.phase("archive", "started")
     zip_path = Path(args.zipfile).expanduser().resolve()
 
     if not zip_path.is_file():
-        print(f"Error: File not found: {zip_path}")
+        output.error(f"Error: File not found: {zip_path}")
         sys.exit(1)
 
     if not zipfile.is_zipfile(zip_path):
-        print(f"Error: Not a valid zip file: {zip_path}")
+        output.error(f"Error: Not a valid zip file: {zip_path}")
         sys.exit(1)
 
     # The restore target must be the home the command operates under — the
@@ -752,12 +756,13 @@ def run_import(args) -> Optional[int]:
         # Validate
         ok, reason = _validate_backup_zip(zf)
         if not ok:
-            print(f"Error: {reason}")
+            output.error(f"Error: {reason}")
             sys.exit(1)
 
         prefix = _detect_prefix(zf)
         members = [n for n in zf.namelist() if not n.endswith("/")]
         file_count = len(members)
+        output.phase("archive", "complete", total=file_count)
 
         print(f"Backup contains {file_count} files")
         print(f"Target: {display_hermes_home()}")
@@ -775,79 +780,46 @@ def run_import(args) -> Optional[int]:
             print("Importing will overwrite existing files with backup contents.")
             print()
             try:
-                answer = input("Continue? [y/N] ").strip().lower()
+                answer = input(output.prompt()).strip().lower()
             except (EOFError, KeyboardInterrupt):
-                print("\nAborted.")
+                output.error("\nAborted.")
                 sys.exit(1)
             if answer not in {"y", "yes"}:
-                print("Aborted.")
+                output.error("Aborted.")
                 return
 
         # Refuse damaged archives before writing any user files. Runtime and PM-local
         # members skipped below cannot block restoration of the portable data.
         print("\nChecking archive integrity ...")
-        corrupt = _find_corrupt_members(zf, [m for m in members if not _import_member_rel(m, prefix)[1]])
+        output.phase("check", "started")
+        corrupt = _find_corrupt_members(zf, [m for m in members if not _import_member_rel(m, prefix)[1]], output)
         if corrupt:
-            _print_capped(f"Error: backup archive is damaged ({len(corrupt)} member(s) fail to "
-                          f"decompress or fail their CRC); nothing was restored:", corrupt, "  ")
+            if output.progress_only:
+                for error in corrupt:
+                    output.error(error)
+                output.phase("check", "failed", errors=len(corrupt))
+            else:
+                _print_capped(f"Error: backup archive is damaged ({len(corrupt)} member(s) fail to "
+                              f"decompress or fail their CRC); nothing was restored:", corrupt, "  ")
             return 1
 
         # Extract
         print(f"\nImporting {file_count} files ...")
+        output.phase("restore", "started", total=file_count)
         hermes_root.mkdir(parents=True, exist_ok=True)
 
         t0 = time.monotonic()
         from gateway.runtime_ownership import OwnershipConflict
         try:
             restored, restored_external, errors, skipped_runtime, db_shrunk = _import_members(
-                zf, members, prefix, hermes_root, file_count)
+                zf, members, prefix, hermes_root, file_count, output=output)
         except OwnershipConflict as exc:
-            print(f"\nImport refused; no files restored: {exc}")
+            output.error(f"\nImport refused; no files restored: {exc}")
             sys.exit(1)
         elapsed = time.monotonic() - t0
 
-        # Summary
-        print()
-        print(f"Import {'incomplete' if errors else 'complete'}: {restored} files restored in {elapsed:.1f}s")
-        print(f"  Target: {display_hermes_home()}")
-
-        if restored_external:
-            print(
-                f"\n  Restored {restored_external} memory-provider file(s) to "
-                f"their original location(s) outside {display_hermes_home()}."
-            )
-
-        if errors:
-            print(f"\n  Warnings ({len(errors)} files skipped):")
-            for e in errors[:10]:
-                print(e)
-            if len(errors) > 10:
-                print(f"  ... and {len(errors) - 10} more")
-
-        if db_shrunk:
-            # The backup predates work that is now overwritten. Say so: the
-            # reported incident was twelve sessions disappearing with nothing
-            # logged anywhere (issue #100960).
-            print("\n  ⚠ Session data replaced by older backup contents:")
-            for rel, before, after in db_shrunk:
-                print(
-                    f"    {rel}: {before[0]} session(s) / {before[1]} message(s)"
-                    f" -> {after[0]} / {after[1]}"
-                )
-            print(
-                "    Anything recorded after the backup was taken is not in it. "
-                f"{_snapshot_recovery_hint()}"
-            )
-
-        if skipped_runtime:
-            print(
-                f"\n  Preserved {len(skipped_runtime)} runtime state "
-                f"file(s) (kept this machine's, not the backup's):"
-            )
-            for rel in sorted(skipped_runtime)[:10]:
-                print(f"    {rel}")
-            if len(skipped_runtime) > 10:
-                print(f"    ... and {len(skipped_runtime) - 10} more")
+        print_import_summary(output, restored, elapsed, restored_external, errors, skipped_runtime, db_shrunk)
+        output.phase("finalize", "started")
 
         # Post-import: restore profile wrapper scripts
         profiles_dir = hermes_root / "profiles"
@@ -867,10 +839,10 @@ def run_import(args) -> Optional[int]:
                         continue
                     collision = check_alias_collision(profile_name)
                     if collision:
-                        print(f"  Skipped alias '{profile_name}': {collision}")
+                        output.error(f"  Skipped alias '{profile_name}': {collision}")
                         restored_profiles.append((profile_name, False))
                     else:
-                        wrapper = create_wrapper_script(profile_name)
+                        wrapper = output.finalize(create_wrapper_script, profile_name)
                         restored_profiles.append((profile_name, wrapper is not None))
 
                 if restored_profiles:
@@ -887,7 +859,7 @@ def run_import(args) -> Optional[int]:
             except ImportError:
                 # hermes_cli.profiles might not be available (fresh install)
                 if any(profiles_dir.iterdir()):
-                    print("\n  Profiles detected but aliases could not be created.")
+                    output.error("\n  Profiles detected but aliases could not be created.")
                     print("  Run: hermes profile list  (after installing hermes)")
 
         # Guidance
@@ -902,7 +874,9 @@ def run_import(args) -> Optional[int]:
             for pname in gw_profiles:
                 print(f"  hermes -p {pname} gateway install")
 
-        _revive_gateway_after_import(hermes_root)
+        output.finalize(_revive_gateway_after_import, hermes_root)
+        output.phase("finalize", "incomplete" if errors else "complete",
+                     restored=restored, skipped=len(skipped_runtime), errors=len(errors))
 
         if errors:
             print(f"Import incomplete: {len(errors)} file(s) were not restored (see Warnings above). "
@@ -912,7 +886,7 @@ def run_import(args) -> Optional[int]:
 
 
 def _import_members(
-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int
+    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, *, output=None
 ) -> tuple[int, int, list[str], list[str], list[tuple[str, tuple[int, int], tuple[int, int]]]]:
     """Reserve all affected profiles before publishing even the first config file."""
     from gateway.runtime_ownership import exclusive_maintenance
@@ -931,7 +905,7 @@ def _import_members(
         if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
             homes.update([target.absolute().parent, target.resolve().parent])
     with exclusive_maintenance(homes):
-        return _import_members_exclusive(zf, members, prefix, hermes_root, file_count)
+        return _import_members_exclusive(zf, members, prefix, hermes_root, file_count, output=output)
 
 
 def _import_external_member(
@@ -962,13 +936,16 @@ def _import_external_member(
 
 
 def _import_members_exclusive(
-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int
+    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, *, output=None
 ) -> tuple[int, int, list[str], list[str], list[tuple[str, tuple[int, int], tuple[int, int]]]]:
     """Publish every member; return ``(restored, restored_external, errors, skipped_runtime, db_shrunk)``.
 
     ``db_shrunk`` holds ``(rel, live_counts, imported_counts)`` for every session database the
     import replaced with one holding fewer rows — allowed, but never silently (#100960).
     """
+    from hermes_cli.backup_import_output import ImportOutput
+    output = output or ImportOutput()
+    print = output.verbose
     errors = []
     restored = 0
     restored_external = 0
@@ -979,7 +956,7 @@ def _import_members_exclusive(
     # would otherwise create newly restored files as 0600.
     new_file_mode = _default_new_file_mode()
 
-    for member in members:
+    for member in output.track(members, "restore"):
         # External memory-provider state captured under the reserved
         # ``_external/`` arc prefix restores to its original home-relative
         # location (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
@@ -989,6 +966,8 @@ def _import_members_exclusive(
             if _import_external_member(zf, member, home_dir, new_file_mode, errors):
                 restored += 1
                 restored_external += 1
+            elif output.progress_only:
+                output.error(errors[-1])
             if restored % 500 == 0:
                 print(f"  {restored}/{file_count} files ...")
             continue
@@ -1006,6 +985,7 @@ def _import_members_exclusive(
             parts = tuple(normalize_archive_parts(rel))
         except ValueError:
             errors.append(f"  {rel}: path traversal blocked")
+            output.member_error(errors[-1])
             continue
 
         # Never overwrite volatile gateway/process runtime state. These are
@@ -1016,12 +996,14 @@ def _import_members_exclusive(
         # named profiles (profiles/<name>/gateway_state.json) are covered.
         if parts[-1] in _IMPORT_SKIP_NAMES:
             skipped_runtime.append(rel)
+            output.phase("restore", "skipped", skipped=len(skipped_runtime))
             continue
 
         # Older archives may contain PM selections pointing at another machine.
         # Match their home-root paths; a plugin's own facts.json is user data.
         if profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS:
             skipped_runtime.append(rel)
+            output.phase("restore", "skipped", skipped=len(skipped_runtime))
             continue
 
         # A ``.db`` member is page-restored into the live file below; a
@@ -1032,6 +1014,7 @@ def _import_members_exclusive(
         # (_EXCLUDED_SUFFIXES); older or hand-built archives might.
         if rel.endswith(_SQLITE_SIDECAR_SUFFIXES):
             skipped_runtime.append(rel)
+            output.phase("restore", "skipped", skipped=len(skipped_runtime))
             continue
 
         target = hermes_root.joinpath(*parts)
@@ -1041,15 +1024,18 @@ def _import_members_exclusive(
             target.resolve().relative_to(hermes_root.resolve())
         except ValueError:
             errors.append(f"  {rel}: path traversal blocked")
+            output.member_error(errors[-1])
             continue
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.suffix == ".db":
+                output.phase("database", "started")
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
                 before = _count_session_rows(target)
                 _import_db_member(zf, member, target, new_file_mode)
+                output.phase("database", "complete")
                 after = _count_session_rows(target)
                 if before and after and after[1] < before[1]:
                     db_shrunk.append((rel, before, after))
@@ -1060,6 +1046,7 @@ def _import_members_exclusive(
             restored += 1
         except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
             errors.append(f"  {rel}: {exc}")
+            output.member_error(errors[-1])
 
         if restored % 500 == 0:
             print(f"  {restored}/{file_count} files ...")

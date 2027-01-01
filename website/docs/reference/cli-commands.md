@@ -1186,6 +1186,7 @@ Restore a previously created Hermes backup into your Hermes home directory. All 
 | Option | Description |
 |--------|-------------|
 | `-f`, `--force` | Skip the existing-installation confirmation prompt. |
+| `--progress-only` | Emit flushed, newline-delimited progress and errors on stdout instead of the verbose restore summary. |
 
 :::warning
 Stop the gateway before importing to avoid conflicts with running processes.
@@ -1213,6 +1214,21 @@ Importing an older backup over newer work is still allowed, but it is no longer 
 hermes import ~/hermes-backup-20260423.zip           # Prompts before overwriting existing config
 hermes import ~/hermes-backup-20260423.zip --force   # Overwrite without prompting
 ```
+
+For long imports, opt in explicitly (TTY detection never changes the default):
+
+```bash
+hermes import backup.zip --force --progress-only > import-progress.log 2> import-diagnostics.log
+# In another terminal:
+tail -f import-progress.log
+```
+
+Records identify the archive, integrity-check, restore, database and finalization phases.
+File counts advance for processed members, including failures and deliberate skips; the final
+record separates `restored`, `skipped` and `errors`. All member errors are printed, without
+the default summary's ten-error cap. Existing skip rules apply on every rerun; ordinary files
+are still overwritten, not skipped by content comparison. Confirmation is still required
+without `--force`. Service-manager and profile-alias diagnostics remain available on stderr.
 
 ## `hermes logs`
 
