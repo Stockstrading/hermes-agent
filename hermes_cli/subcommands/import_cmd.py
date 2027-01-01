@@ -15,4 +15,7 @@ def build_import_cmd_parser(subparsers, *, cmd_import: Callable) -> None:
     import_parser.add_argument("zipfile", help="Path to the backup zip file")
     import_parser.add_argument(
         "--force", "-f", action="store_true", help="Overwrite existing files without confirmation")
+    import_parser.add_argument(
+        "--progress-only", action="store_true",
+        help="Print flushed, line-oriented progress and errors only (use --force for unattended restores)")
     import_parser.set_defaults(func=cmd_import)
