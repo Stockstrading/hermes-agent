@@ -568,11 +568,12 @@ def _import_db_member(
     member: str,
     target: Path,
     new_file_mode: Optional[int] = None,
-) -> None:
+    *, consent: bool = True,
+) -> str:
     from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
     try:
         with exclusive_maintenance([target.absolute().parent, target.resolve().parent]):
-            _import_db_member_exclusive(zf, member, target, new_file_mode)
+            return _import_db_member_exclusive(zf, member, target, new_file_mode, consent=consent)
     except OwnershipConflict as exc:
         raise OSError(str(exc)) from exc
 
@@ -582,7 +583,8 @@ def _import_db_member_exclusive(
     member: str,
     target: Path,
     new_file_mode: Optional[int] = None,
-) -> None:
+    *, consent: bool = True,
+) -> str:
     """Publish a SQLite ``.db`` member onto *target* without replacing its inode.
 
     ``_extract_member_atomically`` publishes with a rename.  For an ordinary
@@ -616,7 +618,7 @@ def _import_db_member_exclusive(
                 "leave them writing an invisible database. Stop those processes and re-run the import."
             )
         _extract_member_atomically(zf, member, target, new_file_mode)
-        return
+        return "restored"
 
     # The database keeps its own mode/ownership: the bytes come from the
     # archive but the file does not, so the archive has no say in either.
@@ -634,6 +636,11 @@ def _import_db_member_exclusive(
                 shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
+        from hermes_cli.backup_import_compare import databases_match
+        if databases_match(Path(tmp_name), target):
+            return "unchanged"
+        if not consent:
+            raise OSError(f"{target.name} differs from the archive; not overwritten; re-run with --force")
         if not _safe_restore_db(Path(tmp_name), target):
             from hermes_cli.backup import verify_sqlite_integrity
 
@@ -651,6 +658,7 @@ def _import_db_member_exclusive(
             )
         _restore_file_owner(target, owner)
         _restore_file_mode(target, mode)
+        return "replaced"
     finally:
         try:
             os.unlink(tmp_name)

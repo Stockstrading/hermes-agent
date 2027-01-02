@@ -9,6 +9,17 @@ class ImportOutput:
 
     def __init__(self, progress_only=False):
         self.progress_only = progress_only
+        self.consent = True  # Direct helper callers retain their existing restore contract.
+        self.unchanged = 0
+
+    def already_restored(self, rel):
+        self.unchanged += 1
+        self.verbose(f"  {rel}: already restored, skipping")
+        self.phase("restore", "unchanged", unchanged=self.unchanged)
+
+    def replaced_database(self, rel):
+        self.verbose(f"  {rel}: replaced (differed from archive)")
+        self.phase("database", "replaced", reason="differed-from-archive")
 
     def verbose(self, *args):
         if not self.progress_only:
@@ -56,7 +67,8 @@ def print_import_summary(output, restored, elapsed, restored_external, errors, s
 
     say = output.verbose
     say()
-    say(f"Import {'incomplete' if errors else 'complete'}: {restored} files restored in {elapsed:.1f}s")
+    say(f"Import {'incomplete' if errors else 'complete'}: {restored} files restored in {elapsed:.1f}s; "
+        f"{output.unchanged} unchanged (already restored)")
     say(f"  Target: {display_hermes_home()}")
     if restored_external:
         say(f"\n  Restored {restored_external} memory-provider file(s) to "

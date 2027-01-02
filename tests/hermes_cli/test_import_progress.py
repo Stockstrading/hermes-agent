@@ -45,7 +45,7 @@ def test_progress_reports_phases_database_and_skips_on_rerun(import_env, tmp_pat
         zf.writestr("gateway_state.json", "{}")
         zf.writestr("state.db-wal", "not a database")
         zf.writestr("installs/facts.json", "{}")
-    for _ in range(2):
+    for restored, unchanged in ((2, 0), (0, 2)):
         assert run_import(archive) is None
         out = capsys.readouterr().out
         lines = out.splitlines()
@@ -55,7 +55,7 @@ def test_progress_reports_phases_database_and_skips_on_rerun(import_env, tmp_pat
         assert "phase=database status=started" in out
         assert "phase=restore status=skipped" in out
         assert "phase=finalize status=complete" in out
-        assert "restored=2 skipped=3 errors=0" in out
+        assert f"restored={restored} skipped=3 errors=0 unchanged={unchanged}" in out
         assert "\r" not in out and "\x1b" not in out
         assert (home / "config.yaml").read_text() == "# imported\n"
         assert not (home / "gateway_state.json").exists()
