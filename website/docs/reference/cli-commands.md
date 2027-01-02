@@ -1181,11 +1181,11 @@ See [Checkpoints and `/rollback`](../user-guide/checkpoints-and-rollback.md) for
 hermes import <zipfile> [options]
 ```
 
-Restore a previously created Hermes backup into your Hermes home directory. All files in the archive overwrite existing files in your Hermes home; `--force` only skips the confirmation prompt that fires when the target already has a Hermes installation.
+Restore a previously created Hermes backup into your Hermes home directory. Identical files are reported as `already restored, skipping`, without rewriting them. A re-run into an identical, fully restored home exits `0` without prompting. One up-front confirmation is requested only when an existing ordinary file differs; `--force` grants overwrite consent without prompting. Files are rechecked under exclusive maintenance before publication.
 
 | Option | Description |
 |--------|-------------|
-| `-f`, `--force` | Skip the existing-installation confirmation prompt. |
+| `-f`, `--force` | Authorize replacing differing files and databases without prompting. Identical artifacts are still skipped. |
 | `--progress-only` | Emit flushed, newline-delimited progress and errors on stdout instead of the verbose restore summary. |
 
 :::warning
@@ -1194,9 +1194,13 @@ Stop the gateway before importing to avoid conflicts with running processes.
 
 **Exit status:** `1` when the archive is damaged — before anything is written, every member is decompressed once and its CRC checked; if any fail, the command prints `Error: backup archive is damaged (N member(s) …)` with the offending members and stops with the Hermes home untouched. Also `1` when any file from the archive could not be restored (listed under `Warnings (N files skipped)` and summarised as `Import incomplete: …`). The files that did land stay in place, but a script or the dashboard will not report a partial restore as success. Runtime files the import deliberately keeps from this machine (`gateway.pid`, `gateway_state.json`, …) and the older-backup session warning below do not change the exit status.
 
+A differing existing database without overwrite consent is left untouched and exits `1`, with `differs from the archive; not overwritten; re-run with --force`. This includes a home containing only a differing `state.db`, which previously could be overwritten without a prompt. A file changed after the confirmation pre-pass is also refused without consent. Maintenance conflicts, integrity failures, permission errors and EOF at the confirmation prompt remain non-zero; an identical archive never bypasses maintenance ownership. Explicitly answering "no" retains the existing clean-abort behavior.
+
 ### SQLite databases
 
 `.db` members (`state.db`, `kanban.db`, `response_store.db`, …) are not published with a rename like ordinary files. Renaming would replace the file's inode while a gateway, dashboard, or WebUI process still holds the old one open: that process would keep reading pre-import pages and keep writing sessions nobody else can see, and those sessions would simply be absent from the database everyone opens next — with nothing logged. Instead the imported pages are written **into the existing database file**, the same way `/snapshot restore` does it, so every open connection converges on the imported data.
+
+Existing databases are skipped only after integrity checks and a streamed logical comparison that includes committed WAL data, schema and table contents. Physical header differences do not force a rewrite. Derived SQLite statistics and the runtime epoch are excluded from the content hash, but skipping requires the destination epoch to be at least the archive's epoch; unknown equality never counts as unchanged. A differing database replaced with consent is explicitly reported as `replaced (differed from archive)`.
 
 If the live database cannot be replaced safely — the page copy failed *and* another process still holds the file open — the import leaves that database untouched and lists it under `Warnings (N files skipped)`. Stop the holding processes and re-run.
 
@@ -1211,7 +1215,7 @@ Importing an older backup over newer work is still allowed, but it is no longer 
 
 ### Examples
 ```bash
-hermes import ~/hermes-backup-20260423.zip           # Prompts before overwriting existing config
+hermes import ~/hermes-backup-20260423.zip           # Skips identical files; confirms differing ordinary files
 hermes import ~/hermes-backup-20260423.zip --force   # Overwrite without prompting
 ```
 
@@ -1225,10 +1229,11 @@ tail -f import-progress.log
 
 Records identify the archive, integrity-check, restore, database and finalization phases.
 File counts advance for processed members, including failures and deliberate skips; the final
-record separates `restored`, `skipped` and `errors`. All member errors are printed, without
-the default summary's ten-error cap. Existing skip rules apply on every rerun; ordinary files
-are still overwritten, not skipped by content comparison. Confirmation is still required
-without `--force`. Service-manager and profile-alias diagnostics remain available on stderr.
+record separates `restored`, runtime-preserved `skipped`, `errors` and content-identical
+`unchanged`. All member errors are printed, without the default summary's ten-error cap.
+Identical ordinary files and logically equal databases are skipped on every rerun; differing
+ordinary files trigger confirmation without `--force`. Service-manager and profile-alias
+diagnostics remain available on stderr.
 
 ## `hermes logs`
 

@@ -770,24 +770,6 @@ def run_import(args) -> Optional[int]:
         if prefix:
             print(f"Detected archive prefix: {prefix!r} (will be stripped)")
 
-        # Check for existing installation
-        has_config = (hermes_root / "config.yaml").exists()
-        has_env = (hermes_root / ".env").exists()
-
-        if (has_config or has_env) and not args.force:
-            print()
-            print("Warning: Target directory already has Hermes configuration.")
-            print("Importing will overwrite existing files with backup contents.")
-            print()
-            try:
-                answer = input(output.prompt()).strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                output.error("\nAborted.")
-                sys.exit(1)
-            if answer not in {"y", "yes"}:
-                output.error("Aborted.")
-                return
-
         # Refuse damaged archives before writing any user files. Runtime and PM-local
         # members skipped below cannot block restoration of the portable data.
         print("\nChecking archive integrity ...")
@@ -802,6 +784,11 @@ def run_import(args) -> Optional[int]:
                 _print_capped(f"Error: backup archive is damaged ({len(corrupt)} member(s) fail to "
                               f"decompress or fail their CRC); nothing was restored:", corrupt, "  ")
             return 1
+
+        from hermes_cli.backup_import_compare import confirm_import
+        output.consent = confirm_import(zf, members, prefix, hermes_root, args.force, output)
+        if output.consent is None:
+            return
 
         # Extract
         print(f"\nImporting {file_count} files ...")
@@ -876,7 +863,7 @@ def run_import(args) -> Optional[int]:
 
         output.finalize(_revive_gateway_after_import, hermes_root)
         output.phase("finalize", "incomplete" if errors else "complete",
-                     restored=restored, skipped=len(skipped_runtime), errors=len(errors))
+                     restored=restored, skipped=len(skipped_runtime), errors=len(errors), unchanged=output.unchanged)
 
         if errors:
             print(f"Import incomplete: {len(errors)} file(s) were not restored (see Warnings above). "
@@ -909,30 +896,13 @@ def _import_members(
 
 
 def _import_external_member(
-    zf: zipfile.ZipFile, member: str, home_dir: Path, new_file_mode: int, errors: list[str]
+    zf: zipfile.ZipFile, member: str, home_dir: Path, new_file_mode: Optional[int], errors: list[str], output=None
 ) -> bool:
-    """Publish one ``_external/`` member under the user's home; False (with ``errors`` appended)
-    when it is a traversal or cannot be written."""
-    target = home_dir / member[len(_EXTERNAL_PREFIX):]
-    # Security: the resolved target must stay under the home dir.
-    try:
-        target.resolve().relative_to(home_dir)
-    except ValueError:
-        errors.append(f"  {member}: path traversal blocked")
-        return False
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _extract_member_atomically(zf, member, target, new_file_mode)
-        # External provider configs commonly hold credentials.
-        if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
-        return True
-    except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-        errors.append(f"  {member}: {exc}")
-        return False
+    """Publish external state with the same consent and idempotency as home files."""
+    from hermes_cli.backup_import_compare import import_external_member
+    from hermes_cli.backup_import_output import ImportOutput
+    return import_external_member(zf, member, home_dir, new_file_mode, errors,
+                                  output or ImportOutput(), _extract_member_atomically)
 
 
 def _import_members_exclusive(
@@ -944,6 +914,7 @@ def _import_members_exclusive(
     import replaced with one holding fewer rows — allowed, but never silently (#100960).
     """
     from hermes_cli.backup_import_output import ImportOutput
+    from hermes_cli.backup_import_compare import publish_home_member
     output = output or ImportOutput()
     print = output.verbose
     errors = []
@@ -963,10 +934,11 @@ def _import_members_exclusive(
         if member.startswith(_EXTERNAL_PREFIX):
             if not member[len(_EXTERNAL_PREFIX):]:
                 continue
-            if _import_external_member(zf, member, home_dir, new_file_mode, errors):
+            error_count = len(errors)
+            if _import_external_member(zf, member, home_dir, new_file_mode, errors, output):
                 restored += 1
                 restored_external += 1
-            elif output.progress_only:
+            elif output.progress_only and len(errors) > error_count:
                 output.error(errors[-1])
             if restored % 500 == 0:
                 print(f"  {restored}/{file_count} files ...")
@@ -1029,21 +1001,8 @@ def _import_members_exclusive(
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.suffix == ".db":
-                output.phase("database", "started")
-                # Count before the write: afterwards the rows this import
-                # drops are gone and there is nothing left to compare.
-                before = _count_session_rows(target)
-                _import_db_member(zf, member, target, new_file_mode)
-                output.phase("database", "complete")
-                after = _count_session_rows(target)
-                if before and after and after[1] < before[1]:
-                    db_shrunk.append((rel, before, after))
-            else:
-                _extract_member_atomically(zf, member, target, new_file_mode)
-            if target.name in _SECRET_FILE_NAMES:
-                os.chmod(target, 0o600)
-            restored += 1
+            restored += publish_home_member(zf, member, target, mode=new_file_mode,
+                                            output=output, db_shrunk=db_shrunk, rel=rel)
         except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
             errors.append(f"  {rel}: {exc}")
             output.member_error(errors[-1])
